@@ -1,0 +1,260 @@
+package labctl
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Session models one item from `labctl playground list -o json`.
+type Session struct {
+	ID          string        `json:"id"`
+	Title       string        `json:"title"`
+	CreatedAt   string        `json:"createdAt"`
+	ExpiresInMS int64         `json:"expiresIn"`
+	MaxPlayTime string        `json:"maxPlayTime"`
+	PageURL     string        `json:"pageUrl"`
+	Status      SessionStatus `json:"status"`
+	Playground  PlaygroundRef `json:"playground"`
+	Machines    []MachineSpec `json:"machines"`
+}
+
+type SessionStatus struct {
+	StateEvents []StateEvent    `json:"stateEvents"`
+	Machines    []MachineStatus `json:"machines"`
+}
+
+type StateEvent struct {
+	State string `json:"state"`
+	At    string `json:"at"`
+}
+
+type MachineStatus struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+type PlaygroundRef struct {
+	Name  string `json:"name"`
+	Title string `json:"title"`
+}
+
+type MachineSpec struct {
+	Name string `json:"name"`
+}
+
+// State returns the latest reported lifecycle state for the session.
+func (s Session) State() string {
+	if n := len(s.Status.StateEvents); n > 0 {
+		return strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State))
+	}
+	for _, m := range s.Status.Machines {
+		if st := strings.ToUpper(strings.TrimSpace(m.State)); st != "" {
+			return st
+		}
+	}
+	return "UNKNOWN"
+}
+
+// IsActive reports whether the session occupies an active playground slot.
+func (s Session) IsActive() bool {
+	switch s.State() {
+	case "CREATED", "WARMING_UP", "WARMED_UP", "STARTING", "INITIALIZING", "RUNNING":
+		return true
+	default:
+		return false
+	}
+}
+
+// DisplayName returns the session title when set, otherwise its playground slug + short ID.
+func (s Session) DisplayName() string {
+	if strings.TrimSpace(s.Title) != "" {
+		return s.Title
+	}
+	short := s.ID
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if s.Playground.Name != "" {
+		return fmt.Sprintf("%s (%s)", s.Playground.Name, short)
+	}
+	return short
+}
+
+// ExpiresInDuration formats the remaining lifetime in human-readable form.
+func (s Session) ExpiresInDuration() string {
+	if s.ExpiresInMS <= 0 {
+		return "-"
+	}
+	d := (time.Duration(s.ExpiresInMS) * time.Millisecond).Truncate(time.Minute)
+	if d < time.Minute {
+		return "<1m"
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	if h == 0 {
+		return fmt.Sprintf("%dm", m)
+	}
+	if m == 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
+}
+
+// IsProtected reports whether the session title begins with any configured
+// protected prefix (case-insensitive).
+func (s Session) IsProtected(prefixes []string) (bool, string) {
+	title := strings.ToLower(strings.TrimSpace(s.Title))
+	if title == "" {
+		return false, ""
+	}
+	for _, p := range prefixes {
+		clean := strings.ToLower(strings.TrimSpace(p))
+		if clean != "" && strings.HasPrefix(title, clean) {
+			return true, p
+		}
+	}
+	return false, ""
+}
+
+// ActiveSessions filters sessions to those occupying active slots.
+func ActiveSessions(sessions []Session) []Session {
+	var active []Session
+	for _, s := range sessions {
+		if s.IsActive() {
+			active = append(active, s)
+		}
+	}
+	return active
+}
+
+// CheckCapacity verifies that launching another playground will not exceed maxSlots.
+// A maxSlots value <= 0 disables the limit check.
+func CheckCapacity(sessions []Session, maxSlots int) error {
+	if maxSlots <= 0 {
+		return nil
+	}
+	active := ActiveSessions(sessions)
+	if len(active) < maxSlots {
+		return nil
+	}
+	names := make([]string, 0, len(active))
+	for _, s := range active {
+		names = append(names, s.DisplayName())
+	}
+	return fmt.Errorf("playground slot limit reached (%d/%d active: %s); destroy a session or wait for a slot", len(active), maxSlots, strings.Join(names, ", "))
+}
+
+// ResolveSession selects one session matching query by exact ID, exact Title,
+// exact "lab-"+query title, unique ID prefix, or unique Title prefix.
+// When query is empty and allowImplicitSingle is true, a single active unprotected
+// session is selected automatically.
+func ResolveSession(sessions []Session, query string, protectedPrefixes []string, allowImplicitSingle bool) (Session, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		if !allowImplicitSingle {
+			return Session{}, fmt.Errorf("session name or ID is required")
+		}
+		var candidates []Session
+		for _, s := range ActiveSessions(sessions) {
+			if ok, _ := s.IsProtected(protectedPrefixes); !ok {
+				candidates = append(candidates, s)
+			}
+		}
+		if len(candidates) == 0 {
+			return Session{}, fmt.Errorf("no active unprotected playground found; pass an explicit name or ID")
+		}
+		if len(candidates) == 1 {
+			return candidates[0], nil
+		}
+		names := make([]string, 0, len(candidates))
+		for _, s := range candidates {
+			names = append(names, s.DisplayName())
+		}
+		return Session{}, fmt.Errorf("multiple active playgrounds (%s); specify a name or ID", strings.Join(names, ", "))
+	}
+
+	ql := strings.ToLower(q)
+	labPrefixed := "lab-" + ql
+
+	// 1. Exact ID match
+	for _, s := range sessions {
+		if strings.EqualFold(s.ID, q) {
+			return s, nil
+		}
+	}
+	// 2. Exact title match
+	var exactTitle []Session
+	for _, s := range sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Title), q) {
+			exactTitle = append(exactTitle, s)
+		}
+	}
+	if len(exactTitle) == 1 {
+		return exactTitle[0], nil
+	}
+	if len(exactTitle) > 1 {
+		return Session{}, fmt.Errorf("ambiguous title %q matches %d sessions; use the playground ID", q, len(exactTitle))
+	}
+	// 3. Exact "lab-<query>" title match
+	var exactPrefixed []Session
+	for _, s := range sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Title), labPrefixed) {
+			exactPrefixed = append(exactPrefixed, s)
+		}
+	}
+	if len(exactPrefixed) == 1 {
+		return exactPrefixed[0], nil
+	}
+	if len(exactPrefixed) > 1 {
+		return Session{}, fmt.Errorf("ambiguous name %q matches %d sessions; use the playground ID", q, len(exactPrefixed))
+	}
+
+	// 4. Unique ID prefix or Title prefix (including playground name when untitled)
+	var prefixMatches []Session
+	for _, s := range sessions {
+		idLower := strings.ToLower(s.ID)
+		titleLower := strings.ToLower(strings.TrimSpace(s.Title))
+		pgLower := strings.ToLower(strings.TrimSpace(s.Playground.Name))
+		if strings.HasPrefix(idLower, ql) ||
+			(titleLower != "" && (strings.HasPrefix(titleLower, ql) || strings.HasPrefix(titleLower, labPrefixed))) ||
+			(titleLower == "" && strings.HasPrefix(pgLower, ql)) {
+			prefixMatches = append(prefixMatches, s)
+		}
+	}
+	if len(prefixMatches) == 1 {
+		return prefixMatches[0], nil
+	}
+	if len(prefixMatches) > 1 {
+		names := make([]string, 0, len(prefixMatches))
+		for _, s := range prefixMatches {
+			names = append(names, fmt.Sprintf("%s [%s]", s.DisplayName(), shortID(s.ID)))
+		}
+		return Session{}, fmt.Errorf("ambiguous match %q (%s); pass a more specific name or ID", q, strings.Join(names, ", "))
+	}
+
+	return Session{}, fmt.Errorf("no playground matching %q (run 'labrig ls' to see active sessions)", q)
+}
+
+// ParseCSV splits a comma-separated environment or flag value.
+func ParseCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func shortID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
+}

@@ -1,0 +1,747 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/Canepro/labrig"
+	"github.com/Canepro/labrig/internal/labctl"
+	"github.com/Canepro/labrig/internal/profiles"
+	"github.com/Canepro/labrig/internal/shellinit"
+	"github.com/Canepro/labrig/internal/winsetup"
+)
+
+// Build metadata injected at release time via -ldflags.
+var (
+	Version = "dev"
+	Commit  = "none"
+	Date    = "unknown"
+)
+
+var validIDEs = map[string]bool{
+	"antigravity": true,
+	"code":        true,
+	"cursor":      true,
+	"windsurf":    true,
+	"zed":         true,
+}
+
+// App holds injectable runtime dependencies for the CLI.
+type App struct {
+	Client   labctl.Client
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Getenv   func(string) string
+	Now      func() time.Time
+	GOOS     string
+	BinName  string
+	HomeDir  func() (string, error)
+	LookPath func(string) (string, error)
+}
+
+// NewApp returns an App wired to the real environment and labctl binary.
+func NewApp() *App {
+	return &App{
+		Client:   labctl.NewExecClient(os.Getenv("LABRIG_LABCTL_BIN")),
+		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		Getenv:   os.Getenv,
+		Now:      time.Now,
+		GOOS:     runtime.GOOS,
+		BinName:  "labrig",
+		HomeDir:  os.UserHomeDir,
+		LookPath: exec.LookPath,
+	}
+}
+
+// Run dispatches the CLI arguments and returns a process exit code.
+func (a *App) Run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		a.printRootHelp()
+		return 0
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	var err error
+	switch cmd {
+	case "-h", "--help", "help":
+		a.printRootHelp()
+		return 0
+	case "version", "--version", "-v":
+		fmt.Fprintf(a.Stdout, "labrig %s (commit %s, built %s)\n", Version, Commit, Date)
+		return 0
+	case "up":
+		err = a.cmdUp(ctx, rest)
+	case "equip":
+		err = a.cmdEquip(ctx, rest)
+	case "ssh":
+		err = a.cmdSSH(ctx, rest)
+	case "ls", "list":
+		err = a.cmdList(ctx, rest)
+	case "down", "rm", "destroy":
+		err = a.cmdDown(ctx, rest)
+	case "catalog", "cat":
+		err = a.cmdCatalog(ctx, rest)
+	case "init":
+		err = a.cmdInit(rest)
+	case "mise-config":
+		err = a.cmdMiseConfig(rest)
+	case "setup":
+		err = a.cmdSetup(rest)
+	default:
+		fmt.Fprintf(a.Stderr, "labrig: unknown command %q\n\n", cmd)
+		a.printRootHelp()
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(a.Stderr, "labrig: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (a *App) defaultMaxSlots() int {
+	raw := strings.TrimSpace(a.Getenv("LABRIG_MAX_SLOTS"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func (a *App) defaultProtectedPrefixes() string {
+	return strings.TrimSpace(a.Getenv("LABRIG_PROTECTED_PREFIXES"))
+}
+
+func (a *App) cmdUp(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		nameFlag     = fs.String("name", "", "session title (prefixed with 'lab-' automatically unless already prefixed)")
+		withFlag     = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+		machineFlag  = fs.String("machine", "", "target machine inside the playground (defaults to first machine)")
+		userFlag     = fs.String("user", "", "SSH user inside the playground (defaults to playground default user)")
+		openFlag     = fs.Bool("open", false, "open the playground in a browser instead of SSH")
+		ideFlag      = fs.String("ide", "", "open the playground in a local IDE (antigravity|code|cursor|windsurf|zed)")
+		noEquipFlag  = fs.Bool("no-equip", false, "start the playground without installing tools or aliases")
+		noConnFlag   = fs.Bool("no-connect", false, "start and equip without opening SSH, browser, or IDE")
+		forceFlag    = fs.Bool("force", false, "install all profile tools even if a binary is already on PATH")
+		dryRunFlag   = fs.Bool("dry-run", false, "print the launch and tool plan without calling labctl")
+		maxSlotsFlag = fs.Int("max-slots", a.defaultMaxSlots(), "refuse launch when active sessions >= max-slots (0 disables; env LABRIG_MAX_SLOTS)")
+		protectFlag  = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes (env LABRIG_PROTECTED_PREFIXES)")
+	)
+	fs.StringVar(nameFlag, "n", "", "shorthand for --name")
+	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig up [playground] [flags]\n\nStart any iximiuz playground (default: ubuntu-26-04), equip it over SSH, and connect.\nShorthands: ubuntu, ubuntu24, debian, docker, podman, k3s, node, go, py (or any of the 37 catalog slugs).\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"--name": true, "-n": true,
+		"--with":    true,
+		"--machine": true, "-m": true,
+		"--user":           true,
+		"--ide":            true,
+		"--max-slots":      true,
+		"--protect-prefix": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("expected at most one playground name, got %d", fs.NArg())
+	}
+
+	rawSlug := a.Getenv("LABRIG_DEFAULT_PLAYGROUND")
+	if fs.NArg() == 1 {
+		rawSlug = fs.Arg(0)
+	}
+	slug, err := profiles.ResolvePlaygroundSlug(rawSlug)
+	if err != nil {
+		return err
+	}
+
+	ide := strings.ToLower(strings.TrimSpace(*ideFlag))
+	if ide != "" && !validIDEs[ide] {
+		return fmt.Errorf("unsupported --ide %q (supported: antigravity, code, cursor, windsurf, zed)", ide)
+	}
+	connectModes := 0
+	if *openFlag {
+		connectModes++
+	}
+	if ide != "" {
+		connectModes++
+	}
+	if *noConnFlag {
+		connectModes++
+	}
+	if connectModes > 1 {
+		return errors.New("choose at most one of --open, --ide, or --no-connect")
+	}
+
+	protected := labctl.ParseCSV(*protectFlag)
+	title, err := buildSessionTitle(*nameFlag, slug, a.Now())
+	if err != nil {
+		return err
+	}
+	if ok, matched := (labctl.Session{Title: title}).IsProtected(protected); ok {
+		return fmt.Errorf("session title %q starts with protected prefix %q; choose a different --name", title, matched)
+	}
+
+	extraProfiles := append(profiles.AutoProfilesForPlayground(slug), profiles.ParseProfileCSV(*withFlag)...)
+	tools, err := profiles.ResolveTools(extraProfiles)
+	if err != nil {
+		return err
+	}
+
+	if *dryRunFlag {
+		fmt.Fprintf(a.Stdout, "Dry run:\n")
+		fmt.Fprintf(a.Stdout, "  Playground: %s\n", slug)
+		fmt.Fprintf(a.Stdout, "  Title:      %s\n", title)
+		fmt.Fprintf(a.Stdout, "  Equip:      %v (force=%v, tools=%d)\n", !*noEquipFlag, *forceFlag, len(tools))
+		if *maxSlotsFlag > 0 {
+			fmt.Fprintf(a.Stdout, "  Max slots:  %d\n", *maxSlotsFlag)
+		}
+		if !*noEquipFlag {
+			fmt.Fprintf(a.Stdout, "\n%s", profiles.RenderMiseTOML(tools))
+		}
+		return nil
+	}
+
+	if *maxSlotsFlag > 0 {
+		sessions, err := a.Client.List(ctx, false)
+		if err != nil {
+			return err
+		}
+		if err := labctl.CheckCapacity(sessions, *maxSlotsFlag); err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintf(a.Stdout, "Starting %s (%s)...\n", slug, title)
+	id, err := a.Client.Start(ctx, labctl.StartOptions{
+		Playground: slug,
+		Title:      title,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "Started playground %s (%s)\n", id, title)
+
+	if !*noEquipFlag {
+		if err := a.equipRemote(ctx, id, *machineFlag, *userFlag, tools, *forceFlag); err != nil {
+			return fmt.Errorf("playground %s (%s) is running, but equip failed: %w\nRetry with: labrig equip %s  or destroy with: labrig down %s", id, title, err, id, id)
+		}
+	}
+
+	switch {
+	case *noConnFlag:
+		fmt.Fprintf(a.Stdout, "Ready. Connect with: labrig ssh %s\n", title)
+		return nil
+	case *openFlag:
+		url, err := a.Client.OpenBrowser(ctx, id)
+		if err != nil {
+			return err
+		}
+		if url != "" {
+			fmt.Fprintln(a.Stdout, url)
+		}
+		return nil
+	case ide != "":
+		return a.Client.OpenIDE(ctx, ide, id, *machineFlag)
+	default:
+		return a.Client.SSHInteractive(ctx, id, *machineFlag, *userFlag)
+	}
+}
+
+func (a *App) cmdEquip(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("equip", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		withFlag    = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+		machineFlag = fs.String("machine", "", "target machine inside the playground (defaults to first machine)")
+		userFlag    = fs.String("user", "", "SSH user inside the playground")
+		forceFlag   = fs.Bool("force", false, "install all profile tools even if a binary is already on PATH")
+		dryRunFlag  = fs.Bool("dry-run", false, "print the equip plan without running SSH")
+		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes (env LABRIG_PROTECTED_PREFIXES)")
+	)
+	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig equip [session] [flags]\n\nInstall your mise tools and kubectl aliases into an already-running playground over labctl ssh.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"--with":    true,
+		"--machine": true, "-m": true,
+		"--user":           true,
+		"--protect-prefix": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("expected at most one session name or ID, got %d", fs.NArg())
+	}
+
+	sessions, err := a.Client.List(ctx, false)
+	if err != nil {
+		return err
+	}
+	protected := labctl.ParseCSV(*protectFlag)
+	query := ""
+	if fs.NArg() == 1 {
+		query = fs.Arg(0)
+	}
+	session, err := labctl.ResolveSession(sessions, query, protected, true)
+	if err != nil {
+		return err
+	}
+	if ok, matched := session.IsProtected(protected); ok {
+		return fmt.Errorf("refusing to equip protected session %q (%s) matching prefix %q", session.Title, session.ID, matched)
+	}
+
+	extraProfiles := append(profiles.AutoProfilesForPlayground(session.Playground.Name), profiles.ParseProfileCSV(*withFlag)...)
+	tools, err := profiles.ResolveTools(extraProfiles)
+	if err != nil {
+		return err
+	}
+
+	if *dryRunFlag {
+		fmt.Fprintf(a.Stdout, "Dry run equip:\n  Session:    %s (%s)\n  Playground: %s\n  Tools:      %d (force=%v)\n\n%s",
+			session.DisplayName(), session.ID, session.Playground.Name, len(tools), *forceFlag, profiles.RenderMiseTOML(tools))
+		return nil
+	}
+
+	fmt.Fprintf(a.Stdout, "Equipping %s (%s)...\n", session.DisplayName(), session.ID)
+	return a.equipRemote(ctx, session.ID, *machineFlag, *userFlag, tools, *forceFlag)
+}
+
+func (a *App) equipRemote(ctx context.Context, id, machine, user string, tools []profiles.ToolSpec, force bool) error {
+	payload := BuildEquipScript(tools, force)
+	return a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, a.Stderr, "bash", "-s")
+}
+
+// BuildEquipScript wraps the canonical embedded bootstrap.sh with pure-base64
+// environment exports on stdin so zero user data crosses the remote SSH argv boundary.
+func BuildEquipScript(tools []profiles.ToolSpec, force bool) string {
+	specsB64 := base64.StdEncoding.EncodeToString([]byte(profiles.FormatToolSpecs(tools)))
+	aliasesB64 := base64.StdEncoding.EncodeToString([]byte(labrig.BashAliases))
+	forceVal := "0"
+	if force {
+		forceVal = "1"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "export LABRIG_FORCE='%s'\n", forceVal)
+	fmt.Fprintf(&b, "export LABRIG_TOOL_SPECS_B64='%s'\n", specsB64)
+	fmt.Fprintf(&b, "export LABRIG_ALIASES_B64='%s'\n", aliasesB64)
+	b.WriteString(labrig.BootstrapScript)
+	if !strings.HasSuffix(labrig.BootstrapScript, "\n") {
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func (a *App) cmdSSH(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ssh", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		machineFlag = fs.String("machine", "", "target machine inside the playground")
+		userFlag    = fs.String("user", "", "SSH user inside the playground")
+		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes")
+	)
+	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
+	fs.StringVar(userFlag, "u", "", "shorthand for --user")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig ssh [session] [flags]\n\nConnect over SSH to a running playground by short name or ID.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"--machine": true, "-m": true,
+		"--user": true, "-u": true,
+		"--protect-prefix": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("expected at most one session name or ID, got %d", fs.NArg())
+	}
+
+	sessions, err := a.Client.List(ctx, false)
+	if err != nil {
+		return err
+	}
+	query := ""
+	if fs.NArg() == 1 {
+		query = fs.Arg(0)
+	}
+	session, err := labctl.ResolveSession(sessions, query, labctl.ParseCSV(*protectFlag), true)
+	if err != nil {
+		return err
+	}
+	return a.Client.SSHInteractive(ctx, session.ID, *machineFlag, *userFlag)
+}
+
+func (a *App) cmdList(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		allFlag      = fs.Bool("all", false, "include stopped and recently terminated playgrounds")
+		jsonFlag     = fs.Bool("json", false, "print machine-readable JSON")
+		maxSlotsFlag = fs.Int("max-slots", a.defaultMaxSlots(), "display slot usage against max-slots (env LABRIG_MAX_SLOTS)")
+		protectFlag  = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes")
+	)
+	fs.BoolVar(allFlag, "a", false, "shorthand for --all")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig ls [flags]\n\nList iximiuz playground sessions and active slot usage.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	sessions, err := a.Client.List(ctx, *allFlag)
+	if err != nil {
+		return err
+	}
+	protected := labctl.ParseCSV(*protectFlag)
+
+	if *jsonFlag {
+		type item struct {
+			ID         string `json:"id"`
+			Title      string `json:"title"`
+			Playground string `json:"playground"`
+			State      string `json:"state"`
+			Active     bool   `json:"active"`
+			Protected  bool   `json:"protected"`
+			ExpiresIn  string `json:"expiresIn"`
+			PageURL    string `json:"pageUrl"`
+		}
+		out := make([]item, 0, len(sessions))
+		for _, s := range sessions {
+			isProt, _ := s.IsProtected(protected)
+			out = append(out, item{
+				ID:         s.ID,
+				Title:      s.Title,
+				Playground: s.Playground.Name,
+				State:      s.State(),
+				Active:     s.IsActive(),
+				Protected:  isProt,
+				ExpiresIn:  s.ExpiresInDuration(),
+				PageURL:    s.PageURL,
+			})
+		}
+		enc := json.NewEncoder(a.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	activeCount := len(labctl.ActiveSessions(sessions))
+	if len(sessions) == 0 {
+		if *maxSlotsFlag > 0 {
+			fmt.Fprintf(a.Stdout, "No active playgrounds (0/%d slots used).\n", *maxSlotsFlag)
+		} else {
+			fmt.Fprintln(a.Stdout, "No active playgrounds.")
+		}
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tTITLE\tPLAYGROUND\tSTATE\tEXPIRES\tROLE")
+	for _, s := range sessions {
+		short := s.ID
+		if len(short) > 10 {
+			short = short[:10]
+		}
+		title := s.Title
+		if title == "" {
+			title = "-"
+		}
+		role := "session"
+		if isProt, _ := s.IsProtected(protected); isProt {
+			role = "protected"
+		} else if strings.HasPrefix(strings.ToLower(s.Title), "lab-") {
+			role = "lab"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", short, title, s.Playground.Name, s.State(), s.ExpiresInDuration(), role)
+	}
+	_ = tw.Flush()
+
+	if *maxSlotsFlag > 0 {
+		fmt.Fprintf(a.Stdout, "\nActive slots: %d/%d\n", activeCount, *maxSlotsFlag)
+	}
+	return nil
+}
+
+func (a *App) cmdDown(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes that cannot be destroyed")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig down <session> [flags]\n\nDestroy a playground session and confirm its removal. Protected prefixes are never destroyed.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"--protect-prefix": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("specify the session name or ID to destroy (run 'labrig ls' to list active sessions)")
+	}
+
+	sessions, err := a.Client.List(ctx, true)
+	if err != nil {
+		return err
+	}
+	protected := labctl.ParseCSV(*protectFlag)
+	session, err := labctl.ResolveSession(sessions, fs.Arg(0), protected, false)
+	if err != nil {
+		return err
+	}
+	if ok, matched := session.IsProtected(protected); ok {
+		return fmt.Errorf("refusing to destroy protected session %q (%s): matches protected prefix %q", session.Title, session.ID, matched)
+	}
+
+	if err := a.Client.Destroy(ctx, session.ID); err != nil {
+		return err
+	}
+
+	// Confirm the session is no longer active after destroy.
+	after, err := a.Client.List(ctx, false)
+	if err != nil {
+		return fmt.Errorf("destroy sent for %s, but confirmation check failed: %w", session.ID, err)
+	}
+	for _, s := range labctl.ActiveSessions(after) {
+		if s.ID == session.ID {
+			return fmt.Errorf("destroy not confirmed: %s (%s) is still listed as %s", session.DisplayName(), session.ID, s.State())
+		}
+	}
+
+	fmt.Fprintf(a.Stdout, "Destroyed %s (%s).\n", session.DisplayName(), session.ID)
+	return nil
+}
+
+func (a *App) cmdCatalog(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("catalog", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	filterFlag := fs.String("filter", "", "optional filter: my-custom, recent, popular, community")
+	fs.StringVar(filterFlag, "f", "", "shorthand for --filter")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	names, err := a.Client.Catalog(ctx, *filterFlag)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		fmt.Fprintln(a.Stdout, n)
+	}
+	return nil
+}
+
+func (a *App) cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	noKube := fs.Bool("no-kube", false, "emit only labrig shortcuts without kubectl aliases")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig init <bash|zsh|pwsh> [flags]\n\nPrint shell aliases for eval or Invoke-Expression.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	reordered := reorderFlags(args, nil)
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("specify a shell: labrig init bash | zsh | pwsh")
+	}
+	out, err := shellinit.Render(fs.Arg(0), a.BinName, !*noKube)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(a.Stdout, out)
+	return err
+}
+
+func (a *App) cmdMiseConfig(args []string) error {
+	fs := flag.NewFlagSet("mise-config", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+	pgFlag := fs.String("playground", "", "optional playground slug to include auto-detected profiles (e.g. k3s)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var extra []string
+	if strings.TrimSpace(*pgFlag) != "" {
+		slug, err := profiles.ResolvePlaygroundSlug(*pgFlag)
+		if err != nil {
+			return err
+		}
+		extra = append(extra, profiles.AutoProfilesForPlayground(slug)...)
+	}
+	extra = append(extra, profiles.ParseProfileCSV(*withFlag)...)
+	tools, err := profiles.ResolveTools(extra)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(a.Stdout, profiles.RenderMiseTOML(tools))
+	return err
+}
+
+func (a *App) cmdSetup(args []string) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+	applyFlag := fs.Bool("apply", false, "write ~/.config/mise/conf.d/labrig.toml (and update User PATH safely on Windows)")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig setup [flags]\n\nPrint or apply a no-admin local workstation setup (mise config + safe Windows User PATH).\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	home, err := a.HomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	_, miseErr := a.LookPath("mise")
+	_, scoopErr := a.LookPath("scoop")
+	plan, err := winsetup.BuildPlan(home, miseErr == nil, scoopErr == nil, profiles.ParseProfileCSV(*withFlag))
+	if err != nil {
+		return err
+	}
+
+	if a.GOOS == "windows" {
+		fmt.Fprint(a.Stdout, winsetup.FormatPlan(plan))
+	} else {
+		fmt.Fprintf(a.Stdout, "Local user-space setup (%s)\n", a.GOOS)
+		fmt.Fprintf(a.Stdout, "  mise config: %s\n", plan.MiseConfigPath)
+		fmt.Fprintf(a.Stdout, "  mise found:  %v\n", plan.HasMise)
+		fmt.Fprintf(a.Stdout, "  Tools:       %d\n\n", len(plan.Tools))
+		if !plan.HasMise {
+			fmt.Fprintln(a.Stdout, "Install mise (no sudo): curl -fsSL https://mise.run | sh")
+		}
+		fmt.Fprintln(a.Stdout, "Shell integration (~/.zshrc or ~/.bashrc):")
+		fmt.Fprintln(a.Stdout, `  eval "$(labrig init zsh)"`)
+	}
+
+	if !*applyFlag {
+		fmt.Fprintln(a.Stdout, "\nRe-run with --apply to write the mise config (and safely update User PATH on Windows).")
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(plan.MiseConfigPath), 0o755); err != nil {
+		return fmt.Errorf("create mise conf.d directory: %w", err)
+	}
+	if err := os.WriteFile(plan.MiseConfigPath, []byte(profiles.RenderMiseTOML(plan.Tools)), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", plan.MiseConfigPath, err)
+	}
+	fmt.Fprintf(a.Stdout, "\nWrote %s\n", plan.MiseConfigPath)
+
+	if a.GOOS == "windows" {
+		if err := os.MkdirAll(plan.ToolsRoot, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", plan.ToolsRoot, err)
+		}
+		added, err := winsetup.ApplyUserPath(plan.RecommendedPaths)
+		if err != nil {
+			return err
+		}
+		if len(added) > 0 {
+			fmt.Fprintf(a.Stdout, "Added to Windows User PATH: %s\n", strings.Join(added, "; "))
+		} else {
+			fmt.Fprintln(a.Stdout, "Windows User PATH already up to date.")
+		}
+	}
+	return nil
+}
+
+func (a *App) printRootHelp() {
+	var b bytes.Buffer
+	b.WriteString("labrig - Launch and equip iximiuz playgrounds and no-admin dev setups.\n\n")
+	b.WriteString("Usage:\n  labrig <command> [arguments] [flags]\n\n")
+	b.WriteString("Commands:\n")
+	b.WriteString("  up [playground]    Start any iximiuz playground, auto-equip tools + aliases, and connect\n")
+	b.WriteString("  equip [session]    Install tools + aliases into an already-running playground\n")
+	b.WriteString("  ssh [session]      SSH into a running playground by short name or ID\n")
+	b.WriteString("  ls                 List active playgrounds and slot usage\n")
+	b.WriteString("  down <session>     Destroy a playground and confirm removal (guards protected prefixes)\n")
+	b.WriteString("  catalog            List available iximiuz playgrounds\n")
+	b.WriteString("  init <shell>       Emit shell shortcuts + kubectl aliases (bash, zsh, pwsh)\n")
+	b.WriteString("  mise-config        Print the generated mise.toml for selected profiles\n")
+	b.WriteString("  setup              Print or apply no-admin local workstation setup (Windows/Mac/Linux)\n")
+	b.WriteString("  version            Print version information\n\n")
+	b.WriteString("Environment variables:\n")
+	b.WriteString("  LABRIG_MAX_SLOTS           Optional active slot limit (e.g. 5)\n")
+	b.WriteString("  LABRIG_PROTECTED_PREFIXES  Comma-separated title prefixes labrig down/equip will never touch\n")
+	b.WriteString("  LABRIG_DEFAULT_WITH        Default extra profiles (e.g. k8s,dev)\n")
+	b.WriteString("  LABRIG_DEFAULT_PLAYGROUND  Default playground slug for 'labrig up' (default: ubuntu-26-04)\n")
+	_, _ = a.Stdout.Write(b.Bytes())
+}
+
+func buildSessionTitle(nameFlag, slug string, now time.Time) (string, error) {
+	trimmed := strings.TrimSpace(nameFlag)
+	if trimmed != "" {
+		if strings.ContainsAny(trimmed, " \t\r\n") {
+			return "", fmt.Errorf("invalid --name %q: spaces and control characters are not allowed", nameFlag)
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), "lab-") {
+			return trimmed, nil
+		}
+		return "lab-" + trimmed, nil
+	}
+	return fmt.Sprintf("lab-%s-%s", slug, now.UTC().Format("1504")), nil
+}
+
+// reorderFlags moves flags ahead of positional arguments so users can write
+// `labrig up k3s --with dev` as well as `labrig up --with dev k3s`.
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, positionals []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			positionals = append(positionals, arg)
+		}
+	}
+	return append(flags, positionals...)
+}

@@ -1,0 +1,25 @@
+# Binaries and build outputs
+/labrig
+/labrig.exe
+/dist/
+/bin/
+*.test
+*.out
+coverage.txt
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local secrets and state
+.env
+.env.*
+.kube/
+.azure/
+*.tfstate
+*.tfstate.*
+*.tfvars

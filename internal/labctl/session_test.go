@@ -1,0 +1,122 @@
+package labctl
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseSessionsJSON(t *testing.T) {
+	// Representative live payload from `labctl playground list -o json`.
+	raw := `[
+	  {
+	    "id": "6b1ee82ebc65df05024972d4",
+	    "title": "",
+	    "expiresIn": 18295363,
+	    "status": {
+	      "stateEvents": [
+	        {"state": "CREATED", "at": "2026-12-13T18:39:11Z"},
+	        {"state": "RUNNING", "at": "2026-12-13T18:47:10Z"}
+	      ],
+	      "machines": [{"name": "ubuntu-01", "state": "RUNNING"}]
+	    },
+	    "playground": {"name": "ubuntu-26-04", "title": "Ubuntu 26.04"},
+	    "pageUrl": "https://labs.iximiuz.com/playgrounds/ubuntu-26-04/6b1ee82ebc65df05024972d4"
+	  }
+	]`
+	sessions, err := ParseSessionsJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseSessionsJSON error: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("got %d sessions, want 1", len(sessions))
+	}
+	s := sessions[0]
+	if s.State() != "RUNNING" || !s.IsActive() {
+		t.Errorf("State=%q IsActive=%v, want RUNNING/true", s.State(), s.IsActive())
+	}
+	if s.Playground.Name != "ubuntu-26-04" {
+		t.Errorf("Playground.Name = %q, want ubuntu-26-04", s.Playground.Name)
+	}
+	if got := s.ExpiresInDuration(); got != "5h4m" {
+		t.Errorf("ExpiresInDuration() = %q, want 5h4m", got)
+	}
+
+	empty, err := ParseSessionsJSON("null")
+	if err != nil || len(empty) != 0 {
+		t.Errorf("ParseSessionsJSON(null) = (%v, %v), want empty/nil", empty, err)
+	}
+}
+
+func TestCapacityAndProtectedGuards(t *testing.T) {
+	mk := func(id, title, state string) Session {
+		return Session{
+			ID:         id,
+			Title:      title,
+			Playground: PlaygroundRef{Name: "ubuntu-26-04"},
+			Status:     SessionStatus{StateEvents: []StateEvent{{State: state}}},
+		}
+	}
+	sessions := []Session{
+		mk("aaa111", "ci-repo-1234", "RUNNING"),
+		mk("bbb222", "lab-dev", "STARTING"),
+		mk("ccc333", "old-stopped", "STOPPED"),
+	}
+
+	// Only 2 active sessions (STOPPED does not occupy a slot).
+	if err := CheckCapacity(sessions, 3); err != nil {
+		t.Errorf("CheckCapacity(2 active, max 3) unexpected error: %v", err)
+	}
+	if err := CheckCapacity(sessions, 2); err == nil || !strings.Contains(err.Error(), "2/2") {
+		t.Errorf("CheckCapacity(2 active, max 2) = %v, want slot limit error", err)
+	}
+	if err := CheckCapacity(sessions, 0); err != nil {
+		t.Errorf("CheckCapacity(max 0) unexpected error: %v", err)
+	}
+
+	if ok, match := sessions[0].IsProtected([]string{"CI-", "repro-"}); !ok || match != "CI-" {
+		t.Errorf("IsProtected(ci-repo-1234) = (%v, %q), want (true, CI-)", ok, match)
+	}
+	if ok, _ := sessions[1].IsProtected([]string{"ci-", "repro-"}); ok {
+		t.Error("IsProtected(lab-dev) = true, want false")
+	}
+}
+
+func TestResolveSessionPriorityAndAmbiguity(t *testing.T) {
+	mk := func(id, title, pg, state string) Session {
+		return Session{
+			ID:         id,
+			Title:      title,
+			Playground: PlaygroundRef{Name: pg},
+			Status:     SessionStatus{StateEvents: []StateEvent{{State: state}}},
+		}
+	}
+	sessions := []Session{
+		mk("1111aaaa0000", "ci-runner-1", "docker", "RUNNING"),
+		mk("2222bbbb0000", "lab-k3s", "k3s", "RUNNING"),
+		mk("2222cccc0000", "lab-k3s-2", "k3s", "RUNNING"),
+	}
+	protected := []string{"ci-"}
+
+	// Exact shorthand without "lab-" resolves lab-k3s cleanly despite lab-k3s-2 sharing prefix.
+	got, err := ResolveSession(sessions, "k3s", protected, false)
+	if err != nil || got.ID != "2222bbbb0000" {
+		t.Fatalf("ResolveSession(k3s) = (%q, %v), want 2222bbbb0000", got.ID, err)
+	}
+
+	// Ambiguous ID prefix fails cleanly.
+	if _, err := ResolveSession(sessions, "2222", protected, false); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("ResolveSession(2222) = %v, want ambiguous error", err)
+	}
+
+	// Implicit empty query selects the single unprotected active session, ignoring protected ci-*.
+	single := sessions[:2]
+	got, err = ResolveSession(single, "", protected, true)
+	if err != nil || got.ID != "2222bbbb0000" {
+		t.Fatalf("ResolveSession('', implicit) = (%q, %v), want 2222bbbb0000", got.ID, err)
+	}
+
+	// Empty query with allowImplicitSingle=false (used by down) always requires explicit target.
+	if _, err := ResolveSession(single, "", protected, false); err == nil {
+		t.Error("ResolveSession('', explicit required) = nil error, want error")
+	}
+}
