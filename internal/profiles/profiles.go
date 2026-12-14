@@ -37,7 +37,7 @@ var k8sPlaygrounds = map[string]bool{
 	"k8s-client-go": true,
 }
 
-var profileOrder = []string{"core", "k8s", "dev", "iac"}
+var profileOrder = []string{"core", "k8s", "dev", "iac", "ops"}
 
 var profileCatalog = map[string][]ToolSpec{
 	"core": {
@@ -71,11 +71,19 @@ var profileCatalog = map[string][]ToolSpec{
 		{MiseKey: "terraform", Binary: "terraform", Version: "latest", Profile: "iac"},
 		{MiseKey: "opentofu", Binary: "tofu", Version: "latest", Profile: "iac"},
 	},
+	"ops": {
+		{MiseKey: "tmux", Binary: "tmux", Version: "latest", Profile: "ops"},
+		{MiseKey: "lazydocker", Binary: "lazydocker", Version: "latest", Profile: "ops"},
+		{MiseKey: "lazygit", Binary: "lazygit", Version: "latest", Profile: "ops"},
+		{MiseKey: "xh", Binary: "xh", Version: "latest", Profile: "ops"},
+		{MiseKey: "dive", Binary: "dive", Version: "latest", Profile: "ops"},
+		{MiseKey: "trivy", Binary: "trivy", Version: "latest", Profile: "ops"},
+	},
 }
 
 // ValidProfileNames returns the user-selectable profile names.
 func ValidProfileNames() []string {
-	return []string{"core", "k8s", "dev", "iac", "full"}
+	return []string{"core", "k8s", "dev", "iac", "ops", "full"}
 }
 
 // ResolvePlaygroundSlug maps friendly shorthand names to official iximiuz catalog slugs

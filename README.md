@@ -65,6 +65,9 @@ labrig up docker --with dev --ide cursor
 # Equip a playground you already opened in the browser
 labrig equip
 
+# Check which tools and aliases are installed inside a running playground
+labrig check
+
 # List sessions and tear down when finished
 labrig ls
 labrig down cluster
@@ -93,6 +96,7 @@ Everyday CLI tools pull `latest` through `mise` (with upstream checksum verifica
 | `k8s` | `--with k8s` (auto on `k3s`/`k8s-*`) | `kubectl`, `helm`, `k9s`, `stern` |
 | `dev` | `--with dev` | `go`, `uv`, `node` (`lts`), `pnpm`, `bun`, `shellcheck`, `delta` |
 | `iac` | `--with iac` | `terraform`, `opentofu` (`tofu`) |
+| `ops` | `--with ops` | `tmux`, `lazydocker`, `lazygit`, `xh`, `dive`, `trivy` |
 | `full` | `--with full` | All of the above |
 
 Inspect the exact generated config at any time:

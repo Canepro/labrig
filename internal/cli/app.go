@@ -126,6 +126,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.cmdUp(ctx, rest)
 	case "equip":
 		err = a.cmdEquip(ctx, rest)
+	case "check":
+		err = a.cmdCheck(ctx, rest)
 	case "ssh":
 		err = a.cmdSSH(ctx, rest)
 	case "ls", "list":
@@ -221,7 +223,7 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 	fs.SetOutput(a.Stderr)
 	var (
 		nameFlag     = fs.String("name", "", "session title (prefixed with 'lab-' automatically unless already prefixed)")
-		withFlag     = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+		withFlag     = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,ops,full)")
 		machineFlag  = fs.String("machine", "", "target machine inside the playground (defaults to first machine)")
 		userFlag     = fs.String("user", "", "SSH user inside the playground (defaults to playground default user)")
 		openFlag     = fs.Bool("open", false, "open the playground in a browser instead of SSH")
@@ -376,7 +378,7 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("equip", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	var (
-		withFlag    = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+		withFlag    = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,ops,full)")
 		machineFlag = fs.String("machine", "", "target machine inside the playground (defaults to first machine)")
 		userFlag    = fs.String("user", "", "SSH user inside the playground")
 		forceFlag   = fs.Bool("force", false, "install all profile tools even if a binary is already on PATH")
@@ -432,6 +434,191 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 
 	fmt.Fprintf(a.Stdout, "Equipping %s (%s)...\n", session.DisplayName(), session.ID)
 	return a.equipRemote(ctx, session.ID, *machineFlag, *userFlag, tools, *forceFlag)
+}
+
+func (a *App) cmdCheck(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		withFlag    = fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles to check (k8s,dev,iac,ops,full)")
+		allFlag     = fs.Bool("all", false, "check all built-in profiles (equivalent to --with full)")
+		machineFlag = fs.String("machine", "", "target machine inside the playground (defaults to first machine)")
+		userFlag    = fs.String("user", "", "SSH user inside the playground")
+		protectFlag csvListFlag
+	)
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
+	fs.BoolVar(allFlag, "a", false, "shorthand for --all")
+	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
+	fs.StringVar(userFlag, "u", "", "shorthand for --user")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: labrig check [session] [flags]\n\nInspect which labrig tools, mise config, and shell aliases are installed inside a running playground (read-only).\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("expected at most one session name or ID, got %d", fs.NArg())
+	}
+
+	sessions, err := a.Client.List(ctx, false)
+	if err != nil {
+		return err
+	}
+	protected := a.resolveProtectedPrefixes(protectFlag.values)
+	query := ""
+	if fs.NArg() == 1 {
+		query = fs.Arg(0)
+	}
+	session, err := labctl.ResolveSession(sessions, query, protected, true)
+	if err != nil {
+		return err
+	}
+
+	extraProfiles := profiles.AutoProfilesForPlayground(session.Playground.Name)
+	if *allFlag {
+		extraProfiles = append(extraProfiles, "full")
+	}
+	extraProfiles = append(extraProfiles, profiles.ParseProfileCSV(*withFlag)...)
+	tools, err := profiles.ResolveTools(extraProfiles)
+	if err != nil {
+		return err
+	}
+
+	payload := BuildCheckScript(tools)
+	var outBuf bytes.Buffer
+	if err := a.Client.SSHRun(ctx, session.ID, *machineFlag, *userFlag, strings.NewReader(payload), &outBuf, a.Stderr, "sh", "-s"); err != nil {
+		return err
+	}
+
+	return renderCheckReport(a.Stdout, session, outBuf.String())
+}
+
+// BuildCheckScript emits a read-only POSIX sh probe that reports mise, config,
+// aliases, and per-tool availability on stdout in pipe-delimited lines.
+func BuildCheckScript(tools []profiles.ToolSpec) string {
+	var specBuf strings.Builder
+	for _, t := range tools {
+		fmt.Fprintf(&specBuf, "%s|%s\n", t.Binary, t.Profile)
+	}
+	specsB64 := base64.StdEncoding.EncodeToString([]byte(specBuf.String()))
+
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	b.WriteString("if ! command -v base64 >/dev/null 2>&1; then\n")
+	b.WriteString("  printf '[labrig] ERROR: base64 is required on the target playground to run labrig check.\\n' >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
+	b.WriteString("mise_data=\"${XDG_DATA_HOME:-$HOME/.local/share}/mise\"\n")
+	b.WriteString("export PATH=\"$HOME/.local/bin:$mise_data/shims:$HOME/.local/share/mise/shims:$PATH\"\n")
+	b.WriteString("mise_bin=\"$(command -v mise 2>/dev/null || true)\"\n")
+	b.WriteString("printf 'META|mise|%s\\n' \"${mise_bin:-missing}\"\n")
+	b.WriteString("cfg_home=\"${XDG_CONFIG_HOME:-$HOME/.config}\"\n")
+	b.WriteString("conf_file=\"$cfg_home/mise/conf.d/labrig.toml\"\n")
+	b.WriteString("if [ -f \"$conf_file\" ]; then printf 'META|conf|present|%s\\n' \"$conf_file\"; else printf 'META|conf|missing|%s\\n' \"$conf_file\"; fi\n")
+	b.WriteString("alias_file=\"$cfg_home/labrig/kube_aliases.sh\"\n")
+	b.WriteString("if [ -f \"$alias_file\" ]; then printf 'META|aliases|present|%s\\n' \"$alias_file\"; else printf 'META|aliases|missing|%s\\n' \"$alias_file\"; fi\n")
+	fmt.Fprintf(&b, "_specs=\"$(printf '%%s' '%s' | base64 -d)\" || exit 1\n", specsB64)
+	b.WriteString("printf '%s\\n' \"$_specs\" | while IFS='|' read -r bin prof; do\n")
+	b.WriteString("  [ -z \"$bin\" ] && continue\n")
+	b.WriteString("  resolved=\"$(command -v \"$bin\" 2>/dev/null || true)\"\n")
+	b.WriteString("  if [ -z \"$resolved\" ]; then\n")
+	b.WriteString("    printf 'TOOL|%s|%s|missing|-|-\\n' \"$bin\" \"$prof\"\n")
+	b.WriteString("  else\n")
+	b.WriteString("    case \"$resolved\" in\n")
+	b.WriteString("      \"$mise_data\"/*|\"$HOME/.local/share/mise\"/*) src=mise ;;\n")
+	b.WriteString("      *) src=system ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("    printf 'TOOL|%s|%s|installed|%s|%s\\n' \"$bin\" \"$prof\" \"$src\" \"$resolved\"\n")
+	b.WriteString("  fi\n")
+	b.WriteString("done\n")
+	return b.String()
+}
+
+func renderCheckReport(w io.Writer, session labctl.Session, raw string) error {
+	type toolRow struct {
+		name, profile, status, source, path string
+	}
+	var (
+		miseVal, confState, confPath, aliasState, aliasPath string
+		rows                                                []toolRow
+		installed                                           int
+	)
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) < 3 {
+			continue
+		}
+		switch parts[0] {
+		case "META":
+			switch parts[1] {
+			case "mise":
+				miseVal = parts[2]
+			case "conf":
+				confState = parts[2]
+				if len(parts) >= 4 {
+					confPath = parts[3]
+				}
+			case "aliases":
+				aliasState = parts[2]
+				if len(parts) >= 4 {
+					aliasPath = parts[3]
+				}
+			}
+		case "TOOL":
+			if len(parts) < 6 {
+				continue
+			}
+			r := toolRow{name: parts[1], profile: parts[2], status: parts[3], source: parts[4], path: parts[5]}
+			if r.status == "installed" {
+				installed++
+			}
+			rows = append(rows, r)
+		}
+	}
+	if len(rows) == 0 {
+		return errors.New("remote check returned no tool status lines")
+	}
+
+	short := session.ID
+	if len(short) > 10 {
+		short = short[:10]
+	}
+	fmt.Fprintf(w, "Playground: %s (%s, %s)\n", session.DisplayName(), short, session.Playground.Name)
+	if miseVal != "" {
+		fmt.Fprintf(w, "mise:       %s\n", miseVal)
+	}
+	if confPath != "" {
+		fmt.Fprintf(w, "Config:     %s (%s)\n", confPath, confState)
+	}
+	if aliasPath != "" {
+		fmt.Fprintf(w, "Aliases:    %s (%s)\n", aliasPath, aliasState)
+	}
+	fmt.Fprintln(w)
+
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TOOL\tPROFILE\tSTATUS\tSOURCE\tPATH")
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.name, r.profile, r.status, r.source, r.path)
+	}
+	_ = tw.Flush()
+
+	missing := len(rows) - installed
+	if missing == 0 {
+		fmt.Fprintf(w, "\nSummary: %d/%d tools installed.\n", installed, len(rows))
+	} else {
+		fmt.Fprintf(w, "\nSummary: %d/%d tools installed (%d missing).\n", installed, len(rows), missing)
+	}
+	return nil
 }
 
 var errUnsupportedDistro = errors.New("unsupported playground distro")
@@ -787,7 +974,7 @@ func (a *App) cmdInit(args []string) error {
 func (a *App) cmdMiseConfig(args []string) error {
 	fs := flag.NewFlagSet("mise-config", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,ops,full)")
 	pgFlag := fs.String("playground", "", "optional playground slug to include auto-detected profiles (e.g. k3s)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -812,7 +999,7 @@ func (a *App) cmdMiseConfig(args []string) error {
 func (a *App) cmdSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,full)")
+	withFlag := fs.String("with", a.Getenv("LABRIG_DEFAULT_WITH"), "comma-separated extra profiles (k8s,dev,iac,ops,full)")
 	applyFlag := fs.Bool("apply", false, "write ~/.config/mise/conf.d/labrig.toml (and update User PATH safely on Windows)")
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "Usage: labrig setup [flags]\n\nPrint or apply a no-admin local workstation setup (mise config + safe Windows User PATH).\n\nFlags:\n")
@@ -900,6 +1087,7 @@ func (a *App) printRootHelp() {
 	b.WriteString("Commands:\n")
 	b.WriteString("  up [playground]    Start any iximiuz playground, auto-equip tools + aliases, and connect\n")
 	b.WriteString("  equip [session]    Install tools + aliases into an already-running playground\n")
+	b.WriteString("  check [session]    Inspect installed tools, mise config, and aliases in a playground\n")
 	b.WriteString("  ssh [session]      SSH into a running playground by short name or ID\n")
 	b.WriteString("  ls                 List active playgrounds and slot usage\n")
 	b.WriteString("  down <session>     Destroy a playground and confirm removal (guards protected prefixes)\n")

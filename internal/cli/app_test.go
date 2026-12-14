@@ -29,6 +29,7 @@ type fakeClient struct {
 	startedOpts        []labctl.StartOptions
 	sshRunCalls        []sshRunCall
 	sshRunErr          error
+	sshRunStdout       string
 	sshRunStderr       string
 	sshInteractive     []string
 	destroyedIDs       []string
@@ -89,7 +90,7 @@ func (f *fakeClient) Start(_ context.Context, opts labctl.StartOptions) (string,
 	return id, nil
 }
 
-func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.Reader, _, stderr io.Writer, remoteArgs ...string) error {
+func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.Reader, stdout, stderr io.Writer, remoteArgs ...string) error {
 	var body string
 	if stdin != nil {
 		b, _ := io.ReadAll(stdin)
@@ -101,6 +102,9 @@ func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.R
 		remoteArgs: remoteArgs,
 		stdin:      body,
 	})
+	if f.sshRunStdout != "" && stdout != nil {
+		_, _ = io.WriteString(stdout, f.sshRunStdout)
+	}
 	if f.sshRunStderr != "" && stderr != nil {
 		_, _ = io.WriteString(stderr, f.sshRunStderr)
 	}
@@ -540,6 +544,81 @@ func TestUpDistinguishesUnsupportedDistroFromGenericExit2(t *testing.T) {
 	}
 	if !strings.Contains(stderrAlpine.String(), "does not support this distro") {
 		t.Errorf("Alpine exit 2 missing clean unsupported-distro message: %s", stderrAlpine.String())
+	}
+}
+
+func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh probe test runs on Unix hosts")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found on PATH")
+	}
+
+	// Execute the real generated BuildCheckScript locally against a fake home/PATH
+	// to verify POSIX sh syntax, base64 decode, and mise vs system source detection.
+	tmp := t.TempDir()
+	sysBin := filepath.Join(tmp, "sysbin")
+	miseShims := filepath.Join(tmp, "home", ".local", "share", "mise", "shims")
+	localBin := filepath.Join(tmp, "home", ".local", "bin")
+	for _, d := range []string{sysBin, miseShims, localBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bin := range []string{filepath.Join(sysBin, "jq"), filepath.Join(miseShims, "tmux"), filepath.Join(localBin, "mise")} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confPath := filepath.Join(tmp, "home", ".config", "mise", "conf.d", "labrig.toml")
+	if err := os.MkdirAll(filepath.Dir(confPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(confPath, []byte("[tools]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	probeTools := []profiles.ToolSpec{
+		{MiseKey: "jq", Binary: "jq", Version: "latest", Profile: "core"},
+		{MiseKey: "tmux", Binary: "tmux", Version: "latest", Profile: "ops"},
+		{MiseKey: "trivy", Binary: "trivy", Version: "latest", Profile: "ops"},
+	}
+	probe := BuildCheckScript(probeTools)
+	cmd := exec.Command(shPath, "-s")
+	cmd.Stdin = strings.NewReader(probe)
+	cmd.Env = []string{
+		"HOME=" + filepath.Join(tmp, "home"),
+		"PATH=" + sysBin + ":/usr/bin:/bin",
+	}
+	rawOut, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("BuildCheckScript execution failed: %v\n%s", err, rawOut)
+	}
+
+	fc := &fakeClient{
+		sessions:     []labctl.Session{runningSession("6b1fef62a262bea85ec240e8", "lab-demo", "ubuntu-26-04")},
+		sshRunStdout: string(rawOut),
+	}
+	app, stdout, stderr := newTestApp(t, fc, nil)
+	if code := app.Run(context.Background(), []string{"check", "--with", "ops"}); code != 0 {
+		t.Fatalf("labrig check --with ops failed: %s", stderr.String())
+	}
+	got := stdout.String()
+	for _, want := range []string{
+		"Playground: lab-demo (6b1fef62a2, ubuntu-26-04)",
+		"jq", "system",
+		"tmux", "mise",
+		"trivy", "missing",
+		"Summary: 2/3 tools installed (1 missing).",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("check output missing %q:\n%s", want, got)
+		}
+	}
+	if len(fc.sshRunCalls) != 1 || strings.Join(fc.sshRunCalls[0].remoteArgs, " ") != "sh -s" {
+		t.Errorf("sshRunCalls = %+v, want single [sh -s]", fc.sshRunCalls)
 	}
 }
 

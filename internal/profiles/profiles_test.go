@@ -93,6 +93,11 @@ func TestResolveToolsProfilesAndVersions(t *testing.T) {
 	if stern, ok := seen["stern"]; !ok || stern.Profile != "k8s" {
 		t.Errorf("stern spec = %+v, want Profile=k8s", stern)
 	}
+	for _, opsKey := range []string{"tmux", "lazydocker", "lazygit", "xh", "dive", "trivy"} {
+		if spec, ok := seen[opsKey]; !ok || spec.Profile != "ops" || spec.Version != "latest" {
+			t.Errorf("%s spec = %+v, want Profile=ops Version=latest", opsKey, spec)
+		}
+	}
 
 	if _, err := ResolveTools([]string{"bogus"}); err == nil {
 		t.Error("ResolveTools([bogus]) = nil error, want error")

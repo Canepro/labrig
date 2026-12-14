@@ -86,6 +86,16 @@ terraform|terraform|latest
 opentofu|tofu|latest
 EOF
         ;;
+      ops)
+        cat <<'EOF'
+tmux|tmux|latest
+lazydocker|lazydocker|latest
+lazygit|lazygit|latest
+xh|xh|latest
+dive|dive|latest
+trivy|trivy|latest
+EOF
+        ;;
       full)
         cat <<'EOF'
 kubectl|kubectl|latest
@@ -101,10 +111,16 @@ shellcheck|shellcheck|latest
 delta|delta|latest
 terraform|terraform|latest
 opentofu|tofu|latest
+tmux|tmux|latest
+lazydocker|lazydocker|latest
+lazygit|lazygit|latest
+xh|xh|latest
+dive|dive|latest
+trivy|trivy|latest
 EOF
         ;;
       *)
-        die "Unknown profile in LABRIG_WITH: '$item' (valid: core, k8s, dev, iac, full)"
+        die "Unknown profile in LABRIG_WITH: '$item' (valid: core, k8s, dev, iac, ops, full)"
         ;;
     esac
   done

@@ -1,7 +1,13 @@
-# labrig Kubernetes shortcuts for Bash and Zsh
-# Works on Linux, macOS, and WSL. Requires kubectl on PATH.
+# labrig Kubernetes and shell shortcuts for Bash and Zsh
+# Works on Linux, macOS, and WSL. Requires kubectl on PATH for k* shortcuts.
 
 alias k='kubectl'
+
+# Everyday file listing shortcuts when eza is installed
+if command -v eza >/dev/null 2>&1; then
+  alias ll='eza -la --icons --git'
+  alias lt='eza --tree --level=2 --icons'
+fi
 
 # Common resources
 alias kgp='kubectl get pods'
@@ -113,3 +119,26 @@ kexec() {
     fi
   fi
 }
+
+# Interactive tab-completion for kubectl and the `k` shortcut.
+case $- in
+  *i*)
+    if command -v kubectl >/dev/null 2>&1; then
+      if [ -n "${BASH_VERSION:-}" ]; then
+        if _labrig_kc="$(kubectl completion bash 2>/dev/null)" && [ -n "$_labrig_kc" ]; then
+          eval "$_labrig_kc"
+          if declare -F __start_kubectl >/dev/null 2>&1; then
+            complete -o default -F __start_kubectl k
+          fi
+        fi
+        unset _labrig_kc
+      elif [ -n "${ZSH_VERSION:-}" ] && typeset -f compdef >/dev/null 2>&1; then
+        if _labrig_kc="$(kubectl completion zsh 2>/dev/null)" && [ -n "$_labrig_kc" ]; then
+          eval "$_labrig_kc"
+          compdef __start_kubectl k 2>/dev/null || true
+        fi
+        unset _labrig_kc
+      fi
+    fi
+    ;;
+esac
