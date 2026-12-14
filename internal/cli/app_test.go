@@ -601,3 +601,57 @@ func TestSingleAndDoubleDashFlagsAfterPositionalPreserveTargets(t *testing.T) {
 		t.Fatalf("startedOpts = %+v, want k3s/lab-box1", fcUp.startedOpts)
 	}
 }
+
+func TestTrailingMissingFlagValueFailsClosedAndTerminatorPreservesPositionals(t *testing.T) {
+	sessions := []labctl.Session{
+		runningSession("aaa", "lab-demo", "ubuntu-26-04"),
+		runningSession("bbb", "lab-other", "docker"),
+	}
+
+	// Trailing value-taking flags missing their value must fail with zero side effects.
+	badInvocations := [][]string{
+		{"down", "demo", "other", "--protect-prefix"},
+		{"down", "demo", "other", "-protect-prefix"},
+		{"equip", "lab-demo", "--protect-prefix"},
+		{"equip", "lab-demo", "-protect-prefix"},
+		{"ssh", "lab-demo", "--protect-prefix"},
+		{"ssh", "lab-demo", "-protect-prefix"},
+		{"up", "k3s", "--no-connect", "--no-equip", "--name"},
+		{"up", "k3s", "--no-connect", "--no-equip", "-name"},
+	}
+	for _, argv := range badInvocations {
+		fc := &fakeClient{sessions: sessions, startID: "should-not-start"}
+		app, _, stderr := newTestApp(t, fc, nil)
+		if code := app.Run(context.Background(), argv); code == 0 {
+			t.Errorf("argv %v unexpectedly exited 0", argv)
+		}
+		if len(fc.destroyedIDs) != 0 || len(fc.sshRunCalls) != 0 || len(fc.sshInteractive) != 0 || len(fc.startedOpts) != 0 {
+			t.Errorf("argv %v performed side effect despite missing flag value", argv)
+		}
+		if !strings.Contains(stderr.String(), "flag needs an argument") {
+			t.Errorf("argv %v stderr = %q, want missing argument error", argv, stderr.String())
+		}
+	}
+
+	// Trailing `--` terminator after a positional must not become an extra positional.
+	fcDown := &fakeClient{
+		sessions:        sessions,
+		listAfterDelete: []labctl.Session{sessions[1]},
+	}
+	appDown, _, stderrDown := newTestApp(t, fcDown, nil)
+	if code := appDown.Run(context.Background(), []string{"down", "demo", "--"}); code != 0 {
+		t.Fatalf("down demo -- failed: %s", stderrDown.String())
+	}
+	if len(fcDown.destroyedIDs) != 1 || fcDown.destroyedIDs[0] != "aaa" {
+		t.Fatalf("down demo -- destroyed %v, want [aaa]", fcDown.destroyedIDs)
+	}
+
+	fcInit := &fakeClient{}
+	appInit, stdoutInit, stderrInit := newTestApp(t, fcInit, nil)
+	if code := appInit.Run(context.Background(), []string{"init", "bash", "--"}); code != 0 {
+		t.Fatalf("init bash -- failed: %s", stderrInit.String())
+	}
+	if !strings.Contains(stdoutInit.String(), "alias lup=") {
+		t.Errorf("init bash -- output missing aliases:\n%s", stdoutInit.String())
+	}
+}

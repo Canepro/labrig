@@ -241,7 +241,11 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -383,7 +387,11 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -490,7 +498,11 @@ func (a *App) cmdSSH(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -618,7 +630,11 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -720,7 +736,11 @@ func (a *App) cmdInit(args []string) error {
 		fmt.Fprintf(a.Stderr, "Usage: labrig init <bash|zsh|pwsh> [flags]\n\nPrint shell aliases for eval or Invoke-Expression.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
+	reordered, err := reorderFlagsForSet(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -871,7 +891,10 @@ type boolFlag interface {
 // reorderFlagsForSet moves flags (and their values) ahead of positional
 // arguments using the FlagSet's registered definitions so both single-dash
 // (-flag) and double-dash (--flag) forms stay paired with their values.
-func reorderFlagsForSet(fs *flag.FlagSet, args []string) []string {
+// Trailing value-taking flags missing their value fail immediately rather than
+// consuming an earlier positional argument, and a `--` terminator separates
+// collected flags from all literal positionals.
+func reorderFlagsForSet(fs *flag.FlagSet, args []string) ([]string, error) {
 	valueFlags := make(map[string]bool)
 	fs.VisitAll(func(f *flag.Flag) {
 		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
@@ -884,7 +907,7 @@ func reorderFlagsForSet(fs *flag.FlagSet, args []string) []string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			positionals = append(positionals, args[i:]...)
+			positionals = append(positionals, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
@@ -897,15 +920,26 @@ func reorderFlagsForSet(fs *flag.FlagSet, args []string) []string {
 				hasEq = true
 			}
 			if dashCount <= 2 && name != "" {
-				flags = append(flags, arg)
-				if !hasEq && valueFlags[name] && i+1 < len(args) {
+				if !hasEq && valueFlags[name] {
+					if i+1 >= len(args) {
+						return nil, fmt.Errorf("flag needs an argument: %s", arg)
+					}
+					flags = append(flags, arg, args[i+1])
 					i++
-					flags = append(flags, args[i])
+					continue
 				}
+				flags = append(flags, arg)
 				continue
 			}
 		}
 		positionals = append(positionals, arg)
 	}
-	return append(flags, positionals...)
+	if len(positionals) > 0 {
+		out := make([]string, 0, len(flags)+1+len(positionals))
+		out = append(out, flags...)
+		out = append(out, "--")
+		out = append(out, positionals...)
+		return out, nil
+	}
+	return flags, nil
 }
