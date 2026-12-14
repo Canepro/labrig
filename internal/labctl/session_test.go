@@ -49,9 +49,16 @@ func TestParseSessionsJSON(t *testing.T) {
 	if err != nil || len(emptyArr) != 0 {
 		t.Errorf("ParseSessionsJSON([]) = (%v, %v), want empty/nil", emptyArr, err)
 	}
-	for _, blank := range []string{"", "   \n"} {
-		if _, err := ParseSessionsJSON(blank); err == nil {
-			t.Errorf("ParseSessionsJSON(%q) = nil error, want error on empty output", blank)
+	for _, bad := range []string{
+		"",
+		"   \n",
+		"[{}]",
+		"[null]",
+		`[{"id":"   "}]`,
+		`[{"status":{"machines":[{"name":"m1","state":"RUNNING"}]}}]`,
+	} {
+		if _, err := ParseSessionsJSON(bad); err == nil {
+			t.Errorf("ParseSessionsJSON(%q) = nil error, want error", bad)
 		}
 	}
 }
@@ -88,6 +95,23 @@ func TestMixedMachineStatesWithoutStateEvents(t *testing.T) {
 	allStopped := mk("STOPPED", "TERMINATED")
 	if allStopped.IsActive() || !allStopped.IsTerminal() {
 		t.Errorf("all terminal: active=%v terminal=%v", allStopped.IsActive(), allStopped.IsTerminal())
+	}
+
+	// Blank final stateEvent must fall back consistently to machine state in State, IsActive, and CheckCapacity.
+	blankEventRunning := Session{
+		ID:    "blank-ev",
+		Title: "lab-blank",
+		Status: SessionStatus{
+			StateEvents: []StateEvent{{State: ""}},
+			Machines:    []MachineStatus{{Name: "m1", State: "RUNNING"}},
+		},
+	}
+	if blankEventRunning.State() != "RUNNING" || !blankEventRunning.IsActive() || blankEventRunning.IsTerminal() {
+		t.Errorf("blank event + RUNNING machine: state=%q active=%v terminal=%v",
+			blankEventRunning.State(), blankEventRunning.IsActive(), blankEventRunning.IsTerminal())
+	}
+	if err := CheckCapacity([]Session{blankEventRunning}, 1); err == nil {
+		t.Error("CheckCapacity missed active machine hidden behind blank stateEvent")
 	}
 }
 

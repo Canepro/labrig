@@ -61,15 +61,20 @@ func isTerminalState(state string) bool {
 	}
 }
 
+func (s Session) latestEventState() string {
+	if n := len(s.Status.StateEvents); n > 0 {
+		return strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State))
+	}
+	return ""
+}
+
 // State returns the authoritative lifecycle state for the session.
-// When session-level state events are absent, any active machine state takes
-// precedence over non-terminal states, which in turn take precedence over
+// When session-level state events are absent or blank, any active machine state
+// takes precedence over non-terminal states, which in turn take precedence over
 // terminal states.
 func (s Session) State() string {
-	if n := len(s.Status.StateEvents); n > 0 {
-		if st := strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)); st != "" {
-			return st
-		}
+	if ev := s.latestEventState(); ev != "" {
+		return ev
 	}
 	firstNonTerminal := ""
 	firstTerminal := ""
@@ -99,23 +104,15 @@ func (s Session) State() string {
 
 // IsActive reports whether the session occupies an active playground slot.
 func (s Session) IsActive() bool {
-	if n := len(s.Status.StateEvents); n > 0 {
-		return isActiveState(strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)))
-	}
-	for _, m := range s.Status.Machines {
-		if isActiveState(strings.ToUpper(strings.TrimSpace(m.State))) {
-			return true
-		}
-	}
-	return false
+	return isActiveState(s.State())
 }
 
 // IsTerminal reports whether the session is in a known terminal state.
-// When session-level state events are absent, every reported machine must be
-// in a known terminal state.
+// When session-level state events are absent or blank, every reported machine
+// must be in a known terminal state.
 func (s Session) IsTerminal() bool {
-	if n := len(s.Status.StateEvents); n > 0 {
-		return isTerminalState(strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)))
+	if ev := s.latestEventState(); ev != "" {
+		return isTerminalState(ev)
 	}
 	if len(s.Status.Machines) == 0 {
 		return false

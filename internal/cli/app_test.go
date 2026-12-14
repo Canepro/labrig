@@ -6,13 +6,16 @@ import (
 	"encoding/base64"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Canepro/labrig/internal/labctl"
+	"github.com/Canepro/labrig/internal/profiles"
 )
 
 type fakeClient struct {
@@ -505,4 +508,52 @@ func TestSlotLockNotBrokenByOldModTimeWhileHeld(t *testing.T) {
 		t.Fatalf("acquireSlotLock after release failed: %v", err)
 	}
 	unlock3()
+}
+
+func TestBuildEquipScriptFailsClosedOnMissingOrFailingBase64(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test runs on Unix hosts")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found on PATH")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found on PATH")
+	}
+
+	tools, err := profiles.ResolveTools(nil)
+	if err != nil {
+		t.Fatalf("ResolveTools: %v", err)
+	}
+	payload := BuildEquipScript(tools, false)
+
+	// Case 1: bash present, base64 missing from PATH -> must exit non-zero.
+	binNoBase64 := t.TempDir()
+	if err := os.Symlink(bashPath, filepath.Join(binNoBase64, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	cmd1 := exec.Command(shPath, "-s")
+	cmd1.Stdin = strings.NewReader(payload)
+	cmd1.Env = []string{"PATH=" + binNoBase64}
+	if out, err := cmd1.CombinedOutput(); err == nil {
+		t.Fatalf("BuildEquipScript exited 0 when base64 was missing:\n%s", out)
+	}
+
+	// Case 2: bash present, base64 exits non-zero -> must exit non-zero and not run bash with empty input.
+	binBadBase64 := t.TempDir()
+	if err := os.Symlink(bashPath, filepath.Join(binBadBase64, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	badBase64 := filepath.Join(binBadBase64, "base64")
+	if err := os.WriteFile(badBase64, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(shPath, "-s")
+	cmd2.Stdin = strings.NewReader(payload)
+	cmd2.Env = []string{"PATH=" + binBadBase64}
+	if out, err := cmd2.CombinedOutput(); err == nil {
+		t.Fatalf("BuildEquipScript exited 0 when base64 failed:\n%s", out)
+	}
 }

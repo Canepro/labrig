@@ -207,7 +207,8 @@ func (c *ExecClient) runCapture(ctx context.Context, args ...string) (string, st
 }
 
 // ParseSessionsJSON decodes `labctl playground list -o json` output, accepting
-// JSON `[]` or `null` when no sessions exist while rejecting empty output.
+// JSON `[]` or `null` when no sessions exist while rejecting empty output,
+// null array elements, or entries with missing/blank session IDs.
 func ParseSessionsJSON(raw string) ([]Session, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -216,9 +217,27 @@ func ParseSessionsJSON(raw string) ([]Session, error) {
 	if trimmed == "null" {
 		return nil, nil
 	}
-	var sessions []Session
-	if err := json.Unmarshal([]byte(trimmed), &sessions); err != nil {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawItems); err != nil {
 		return nil, fmt.Errorf("parse labctl JSON: %w", err)
+	}
+	if len(rawItems) == 0 {
+		return nil, nil
+	}
+	sessions := make([]Session, 0, len(rawItems))
+	for i, item := range rawItems {
+		itemTrimmed := strings.TrimSpace(string(item))
+		if itemTrimmed == "" || itemTrimmed == "null" {
+			return nil, fmt.Errorf("parse labctl JSON: session entry %d is null", i)
+		}
+		var s Session
+		if err := json.Unmarshal(item, &s); err != nil {
+			return nil, fmt.Errorf("parse labctl JSON: session entry %d: %w", i, err)
+		}
+		if strings.TrimSpace(s.ID) == "" {
+			return nil, fmt.Errorf("parse labctl JSON: session entry %d is missing id", i)
+		}
+		sessions = append(sessions, s)
 	}
 	return sessions, nil
 }
