@@ -4,7 +4,7 @@
 # Runs with zero sudo/admin privileges either:
 #   1. Standalone in any Ubuntu/Debian/Fedora/Docker/K3s VM:
 #      curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | bash
-#      LABRIG_WITH=k8s,dev curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | bash
+#      curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | LABRIG_WITH=k8s,dev bash
 #   2. Driven by `labrig up` / `labrig equip` over `labctl ssh`.
 
 set -euo pipefail
@@ -127,20 +127,70 @@ ensure_mise() {
   printf '%s\n' "$HOME/.local/bin/mise"
 }
 
+resolve_rc_target() {
+  local path="$1"
+  local hops=0
+  while [ -L "$path" ]; do
+    hops=$((hops + 1))
+    if [ "$hops" -gt 40 ]; then
+      die "Too many symlink levels resolving $1"
+    fi
+    local link_target
+    link_target="$(readlink "$path")"
+    case "$link_target" in
+      /*) path="$link_target" ;;
+      *) path="$(dirname "$path")/$link_target" ;;
+    esac
+  done
+  printf '%s\n' "$path"
+}
+
 write_shell_block() {
   local rc_file="$1"
   local shell_name="$2"
   local start_marker="# >>> labrig >>>"
   local end_marker="# <<< labrig <<<"
+  local target_file
+  local target_dir
   local tmp_file
 
-  touch "$rc_file"
-  tmp_file="$(mktemp)"
-  awk -v s="$start_marker" -v e="$end_marker" '
+  target_file="$(resolve_rc_target "$rc_file")"
+  target_dir="$(dirname "$target_file")"
+  if [ ! -d "$target_dir" ]; then
+    die "Cannot update $rc_file: parent directory $target_dir does not exist"
+  fi
+
+  if [ -e "$target_file" ]; then
+    if ! awk -v s="$start_marker" -v e="$end_marker" '
+      $0 == s {
+        if (in_block) { exit 2 }
+        in_block = 1
+        next
+      }
+      $0 == e {
+        if (!in_block) { exit 3 }
+        in_block = 0
+        next
+      }
+      END {
+        if (in_block) { exit 4 }
+      }
+    ' "$target_file"; then
+      die "Unbalanced labrig marker block in $rc_file; refusing to modify shell config"
+    fi
+  else
+    : > "$target_file"
+  fi
+
+  tmp_file="$(mktemp "$target_dir/.labrig-rc.XXXXXX")"
+  if ! awk -v s="$start_marker" -v e="$end_marker" '
     $0 == s { skip = 1; next }
     $0 == e { skip = 0; next }
     !skip { print }
-  ' "$rc_file" > "$tmp_file"
+  ' "$target_file" > "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "Failed to prepare updated shell config for $rc_file"
+  fi
 
   cat >> "$tmp_file" <<EOF
 $start_marker
@@ -165,7 +215,10 @@ esac
 $end_marker
 EOF
 
-  mv "$tmp_file" "$rc_file"
+  if [ -e "$target_file" ]; then
+    chmod --reference="$target_file" "$tmp_file" 2>/dev/null || true
+  fi
+  mv "$tmp_file" "$target_file"
 }
 
 install_aliases() {
@@ -184,10 +237,27 @@ install_aliases() {
   fi
 }
 
+is_preinstalled_outside_mise() {
+  local bin="$1"
+  local mise_data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mise"
+  local resolved
+  resolved="$(command -v "$bin" 2>/dev/null || true)"
+  if [ -z "$resolved" ]; then
+    return 1
+  fi
+  case "$resolved" in
+    "$mise_data_dir"/*|"$HOME/.local/share/mise"/*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 main() {
   check_platform
 
-  export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+  local mise_shims="${XDG_DATA_HOME:-$HOME/.local/share}/mise/shims"
+  export PATH="$HOME/.local/bin:$mise_shims:$HOME/.local/share/mise/shims:$PATH"
 
   local specs
   if [ -n "${LABRIG_TOOL_SPECS_B64:-}" ]; then
@@ -203,24 +273,73 @@ main() {
   local conf_file="$conf_dir/labrig.toml"
   mkdir -p "$conf_dir"
 
-  local toml_lines=""
+  local -a managed_keys=()
+  local -a managed_vers=()
+  local existing_seen="|"
+
+  # Preserve previously managed tools when composing profiles incrementally.
+  if [ -f "$conf_file" ]; then
+    local existing_line ex_key ex_ver
+    while IFS= read -r existing_line; do
+      case "$existing_line" in
+        \"*\"*=*\"*\")
+          ex_key="${existing_line#\"}"
+          ex_key="${ex_key%%\"*}"
+          ex_ver="${existing_line#*=}"
+          ex_ver="${ex_ver#*\"}"
+          ex_ver="${ex_ver%%\"*}"
+          if [ -n "$ex_key" ] && [ -n "$ex_ver" ]; then
+            case "$existing_seen" in
+              *"|$ex_key|"*) ;;
+              *)
+                existing_seen="${existing_seen}${ex_key}|"
+                managed_keys+=("$ex_key")
+                managed_vers+=("$ex_ver")
+                ;;
+            esac
+          fi
+          ;;
+      esac
+    done < "$conf_file"
+  fi
+
   local skipped=""
   local queued=""
-  local seen="|"
+  local req_seen="|"
 
   while IFS='|' read -r key bin ver; do
     [ -z "$key" ] && continue
-    case "$seen" in
+    case "$req_seen" in
       *"|$key|"*) continue ;;
     esac
-    seen="${seen}${key}|"
+    req_seen="${req_seen}${key}|"
+
+    local already_managed=0
+    local i
+    for ((i = 0; i < ${#managed_keys[@]}; i++)); do
+      if [ "${managed_keys[$i]}" = "$key" ]; then
+        already_managed=1
+        managed_vers[i]="$ver"
+        break
+      fi
+    done
+
+    if [ "$already_managed" -eq 0 ] && [ "$LABRIG_FORCE" != "1" ] && is_preinstalled_outside_mise "$bin"; then
+      skipped="${skipped:+$skipped, }$bin"
+      continue
+    fi
+
+    if [ "$already_managed" -eq 0 ]; then
+      managed_keys+=("$key")
+      managed_vers+=("$ver")
+    fi
 
     if [ "$LABRIG_FORCE" != "1" ] && command -v "$bin" >/dev/null 2>&1; then
       skipped="${skipped:+$skipped, }$bin"
       continue
     fi
+
     queued="${queued:+$queued, }$key@$ver"
-    toml_lines="${toml_lines}\"${key}\" = \"${ver}\"\n"
   done <<< "$specs"
 
   if [ -n "$skipped" ]; then
@@ -228,14 +347,22 @@ main() {
   fi
 
   local mise_bin=""
-  if [ -n "$toml_lines" ]; then
-    mise_bin="$(ensure_mise)"
+  if [ "${#managed_keys[@]}" -gt 0 ]; then
+    local conf_tmp
+    conf_tmp="$(mktemp "$conf_dir/.labrig.toml.XXXXXX")"
     {
       printf '# Managed by labrig. Pin overrides in ~/.config/mise/conf.d/zz-local.toml\n'
       printf '[tools]\n'
-      printf '%b' "$toml_lines"
-    } > "$conf_file"
+      local idx
+      for ((idx = 0; idx < ${#managed_keys[@]}; idx++)); do
+        printf '"%s" = "%s"\n' "${managed_keys[$idx]}" "${managed_vers[$idx]}"
+      done
+    } > "$conf_tmp"
+    mv "$conf_tmp" "$conf_file"
+  fi
 
+  if [ -n "$queued" ]; then
+    mise_bin="$(ensure_mise)"
     log "Installing via mise: $queued"
     MISE_YES=1 "$mise_bin" trust "$conf_file" >/dev/null 2>&1 || true
     MISE_YES=1 "$mise_bin" install
@@ -245,7 +372,7 @@ main() {
 
   install_aliases
   write_shell_block "$HOME/.bashrc" "bash"
-  if [ -f "$HOME/.zshrc" ]; then
+  if [ -f "$HOME/.zshrc" ] || [ -L "$HOME/.zshrc" ]; then
     write_shell_block "$HOME/.zshrc" "zsh"
   fi
 

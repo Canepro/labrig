@@ -45,7 +45,7 @@ func TestResolvePlaygroundSlug(t *testing.T) {
 }
 
 func TestAutoProfilesForPlayground(t *testing.T) {
-	for _, slug := range []string{"k3s", "k3s-bare", "k0s", "k8s-omni", "k8s-client-go"} {
+	for _, slug := range []string{"k3s", "k3s-bare", "k3s-multi", "k0s", "k0s-cluster", "k8s-omni", "k8s-client-go", "k8s-example"} {
 		got := AutoProfilesForPlayground(slug)
 		if len(got) != 1 || got[0] != "k8s" {
 			t.Errorf("AutoProfilesForPlayground(%q) = %v, want [k8s]", slug, got)

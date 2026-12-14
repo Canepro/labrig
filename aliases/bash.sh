@@ -90,12 +90,13 @@ kexec() {
   fi
   local pod="$1"
   shift 1
-  if [ "${1:-}" = "--" ]; then
-    shift 1
-  elif [ -z "$ns" ] && [ $# -ge 2 ] && [ "${1#-}" = "$1" ]; then
-    # Backward-compatible 3-arg form: kexec <namespace> <pod> <cmd...>
+  if [ -z "$ns" ] && [ $# -ge 2 ] && [ "${1#-}" = "$1" ]; then
+    # Backward-compatible 3-arg form: kexec <namespace> <pod> [--] <cmd...>
     ns="$pod"
     pod="$1"
+    shift 1
+  fi
+  if [ "${1:-}" = "--" ]; then
     shift 1
   fi
   if [ $# -eq 0 ]; then

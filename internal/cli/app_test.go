@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,14 +16,19 @@ import (
 )
 
 type fakeClient struct {
-	sessions        []labctl.Session
-	listAfterDelete []labctl.Session
-	startID         string
-	startedOpts     []labctl.StartOptions
-	sshRunCalls     []sshRunCall
-	sshInteractive  []string
-	destroyedIDs    []string
-	destroyCount    int
+	mu                 sync.Mutex
+	sessions           []labctl.Session
+	listAfterDelete    []labctl.Session
+	listAfterDeleteSeq [][]labctl.Session
+	startID            string
+	startAppends       bool
+	startDelay         time.Duration
+	startedOpts        []labctl.StartOptions
+	sshRunCalls        []sshRunCall
+	sshInteractive     []string
+	destroyedIDs       []string
+	destroyCount       int
+	postDeleteReads    int
 }
 
 type sshRunCall struct {
@@ -33,15 +39,37 @@ type sshRunCall struct {
 }
 
 func (f *fakeClient) List(_ context.Context, _ bool) ([]labctl.Session, error) {
-	if f.destroyCount > 0 && f.listAfterDelete != nil {
-		return f.listAfterDelete, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.destroyCount > 0 {
+		if len(f.listAfterDeleteSeq) > 0 {
+			idx := f.postDeleteReads
+			if idx >= len(f.listAfterDeleteSeq) {
+				idx = len(f.listAfterDeleteSeq) - 1
+			}
+			f.postDeleteReads++
+			return append([]labctl.Session(nil), f.listAfterDeleteSeq[idx]...), nil
+		}
+		if f.listAfterDelete != nil {
+			return append([]labctl.Session(nil), f.listAfterDelete...), nil
+		}
 	}
-	return f.sessions, nil
+	return append([]labctl.Session(nil), f.sessions...), nil
 }
 
 func (f *fakeClient) Start(_ context.Context, opts labctl.StartOptions) (string, error) {
+	if f.startDelay > 0 {
+		time.Sleep(f.startDelay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.startedOpts = append(f.startedOpts, opts)
-	return f.startID, nil
+	id := f.startID
+	if f.startAppends {
+		id = opts.Title + "-id"
+		f.sessions = append(f.sessions, runningSession(id, opts.Title, opts.Playground))
+	}
+	return id, nil
 }
 
 func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.Reader, _, _ io.Writer, remoteArgs ...string) error {
@@ -80,28 +108,37 @@ func (f *fakeClient) Catalog(_ context.Context, _ string) ([]string, error) {
 	return []string{"docker", "k3s", "nodejs", "ubuntu-26-04"}, nil
 }
 
-func newTestApp(fc *fakeClient, env map[string]string) (*App, *bytes.Buffer, *bytes.Buffer) {
+func newTestApp(t *testing.T, fc *fakeClient, env map[string]string) (*App, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
 	var out, errBuf bytes.Buffer
 	app := &App{
-		Client:   fc,
-		Stdout:   &out,
-		Stderr:   &errBuf,
-		Getenv:   func(k string) string { return env[k] },
-		Now:      func() time.Time { return time.Date(2026, 12, 13, 21, 5, 0, 0, time.UTC) },
-		GOOS:     "linux",
-		BinName:  "labrig",
-		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		Client:                 fc,
+		Stdout:                 &out,
+		Stderr:                 &errBuf,
+		Getenv:                 func(k string) string { return env[k] },
+		Now:                    func() time.Time { return time.Date(2026, 12, 13, 21, 5, 0, 0, time.UTC) },
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		GOOS:                   "linux",
+		BinName:                "labrig",
+		LookPath:               func(string) (string, error) { return "", os.ErrNotExist },
+		LockPath:               filepath.Join(t.TempDir(), "up.lock"),
+		DestroyConfirmAttempts: 3,
+		DestroyConfirmInterval: 0,
 	}
 	return app, &out, &errBuf
 }
 
-func runningSession(id, title, pg string) labctl.Session {
+func sessionWithState(id, title, pg, state string) labctl.Session {
 	return labctl.Session{
 		ID:         id,
 		Title:      title,
 		Playground: labctl.PlaygroundRef{Name: pg},
-		Status:     labctl.SessionStatus{StateEvents: []labctl.StateEvent{{State: "RUNNING"}}},
+		Status:     labctl.SessionStatus{StateEvents: []labctl.StateEvent{{State: state}}},
 	}
+}
+
+func runningSession(id, title, pg string) labctl.Session {
+	return sessionWithState(id, title, pg, "RUNNING")
 }
 
 func TestUpReordersFlagsAutoEquipsK3sAndUsesStdinOnly(t *testing.T) {
@@ -109,7 +146,7 @@ func TestUpReordersFlagsAutoEquipsK3sAndUsesStdinOnly(t *testing.T) {
 		sessions: []labctl.Session{runningSession("ci000001", "ci-test-abc", "docker")},
 		startID:  "newpg1234567890",
 	}
-	app, _, stderr := newTestApp(fc, map[string]string{
+	app, _, stderr := newTestApp(t, fc, map[string]string{
 		"LABRIG_MAX_SLOTS":          "5",
 		"LABRIG_PROTECTED_PREFIXES": "ci-,repro-",
 	})
@@ -159,7 +196,7 @@ func TestUpBlocksWhenAtSlotLimit(t *testing.T) {
 		},
 		startID: "should-not-start",
 	}
-	app, _, stderr := newTestApp(fc, map[string]string{"LABRIG_MAX_SLOTS": "2"})
+	app, _, stderr := newTestApp(t, fc, map[string]string{"LABRIG_MAX_SLOTS": "2"})
 
 	code := app.Run(context.Background(), []string{"up", "docker"})
 	if code == 0 {
@@ -183,7 +220,7 @@ func TestDownRefusesProtectedAndConfirmsRemoval(t *testing.T) {
 			runningSession("prot111", "ci-runner-abc", "docker"),
 		},
 	}
-	app, stdout, stderr := newTestApp(fc, map[string]string{
+	app, stdout, stderr := newTestApp(t, fc, map[string]string{
 		"LABRIG_PROTECTED_PREFIXES": "ci-,repro-",
 	})
 
@@ -210,7 +247,7 @@ func TestDownRefusesProtectedAndConfirmsRemoval(t *testing.T) {
 		sessions:        []labctl.Session{runningSession("stuck999", "lab-stuck", "ubuntu-26-04")},
 		listAfterDelete: []labctl.Session{runningSession("stuck999", "lab-stuck", "ubuntu-26-04")},
 	}
-	app2, _, stderr2 := newTestApp(fc2, nil)
+	app2, _, stderr2 := newTestApp(t, fc2, nil)
 	if code := app2.Run(context.Background(), []string{"down", "stuck"}); code == 0 {
 		t.Fatal("expected failure when session remains active after Destroy")
 	}
@@ -223,7 +260,7 @@ func TestEquipRefusesProtectedSession(t *testing.T) {
 	fc := &fakeClient{
 		sessions: []labctl.Session{runningSession("prot111", "repro-case1", "docker")},
 	}
-	app, _, stderr := newTestApp(fc, map[string]string{
+	app, _, stderr := newTestApp(t, fc, map[string]string{
 		"LABRIG_PROTECTED_PREFIXES": "ci-,repro-",
 	})
 	if code := app.Run(context.Background(), []string{"equip", "repro-case1"}); code == 0 {
@@ -248,7 +285,7 @@ func TestSetupApplyWritesConfDWithoutTouchingGlobalConfig(t *testing.T) {
 	}
 
 	fc := &fakeClient{}
-	app, _, stderr := newTestApp(fc, nil)
+	app, _, stderr := newTestApp(t, fc, nil)
 	app.HomeDir = func() (string, error) { return tmpHome, nil }
 
 	if code := app.Run(context.Background(), []string{"setup", "--with", "k8s", "--apply"}); code != 0 {
@@ -268,5 +305,172 @@ func TestSetupApplyWritesConfDWithoutTouchingGlobalConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(gotLabrig), `"kubectl" = "latest"`) {
 		t.Errorf("labrig.toml missing kubectl:\n%s", gotLabrig)
+	}
+}
+
+func TestProtectPrefixFlagCombinesWithEnv(t *testing.T) {
+	sessions := []labctl.Session{
+		runningSession("id1", "ci-build", "docker"),
+		runningSession("id2", "team-demo", "docker"),
+		runningSession("id3", "ops-run", "docker"),
+	}
+	env := map[string]string{"LABRIG_PROTECTED_PREFIXES": "ci-"}
+
+	// Passing --protect-prefix team- must NOT drop LABRIG_PROTECTED_PREFIXES=ci-.
+	for _, argv := range [][]string{
+		{"down", "id1", "--protect-prefix", "team-"},
+		{"down", "--protect-prefix", "team-", "id1"},
+		{"down", "id1", "--protect-prefix", ""},
+		{"down", "id2", "--protect-prefix", "team-", "--protect-prefix", "ops-"},
+		{"down", "id3", "--protect-prefix", "team-", "--protect-prefix", "ops-"},
+	} {
+		fc := &fakeClient{sessions: sessions}
+		app, _, _ := newTestApp(t, fc, env)
+		if code := app.Run(context.Background(), argv); code == 0 {
+			t.Errorf("argv %v unexpectedly succeeded on protected session", argv)
+		}
+		if len(fc.destroyedIDs) != 0 {
+			t.Errorf("argv %v called Destroy: %v", argv, fc.destroyedIDs)
+		}
+	}
+
+	// Same additive rule for equip and up.
+	fcEquip := &fakeClient{sessions: sessions}
+	appEquip, _, _ := newTestApp(t, fcEquip, env)
+	if code := appEquip.Run(context.Background(), []string{"equip", "id1", "--protect-prefix", "team-"}); code == 0 {
+		t.Fatal("equip with --protect-prefix team- bypassed env ci- prefix")
+	}
+	if len(fcEquip.sshRunCalls) != 0 {
+		t.Fatal("SSHRun called on env-protected session")
+	}
+
+	fcUp := &fakeClient{startID: "new1"}
+	appUp, _, _ := newTestApp(t, fcUp, map[string]string{"LABRIG_PROTECTED_PREFIXES": "lab-ci-"})
+	if code := appUp.Run(context.Background(), []string{"up", "--name", "lab-ci-1", "--protect-prefix", "lab-team-", "--no-connect", "--no-equip"}); code == 0 {
+		t.Fatal("up with --protect-prefix bypassed env protected prefix")
+	}
+	if len(fcUp.startedOpts) != 0 {
+		t.Fatal("Start called despite env protected prefix")
+	}
+}
+
+func TestDownRejectsTransitionalAndUnknownStatesAndRetries(t *testing.T) {
+	// Remaining in STOPPING across all retry attempts must fail loudly.
+	fcStopping := &fakeClient{
+		sessions:        []labctl.Session{runningSession("id1", "lab-box", "ubuntu-26-04")},
+		listAfterDelete: []labctl.Session{sessionWithState("id1", "lab-box", "ubuntu-26-04", "STOPPING")},
+	}
+	appStopping, _, stderrStopping := newTestApp(t, fcStopping, nil)
+	if code := appStopping.Run(context.Background(), []string{"down", "id1"}); code == 0 {
+		t.Fatal("down succeeded while session remained STOPPING")
+	}
+	if !strings.Contains(stderrStopping.String(), "STOPPING") {
+		t.Errorf("stderr = %q, want STOPPING state in error", stderrStopping.String())
+	}
+
+	// Remaining in UNKNOWN state must also fail loudly.
+	fcUnknown := &fakeClient{
+		sessions:        []labctl.Session{runningSession("id2", "lab-box2", "ubuntu-26-04")},
+		listAfterDelete: []labctl.Session{{ID: "id2", Title: "lab-box2"}},
+	}
+	appUnknown, _, stderrUnknown := newTestApp(t, fcUnknown, nil)
+	if code := appUnknown.Run(context.Background(), []string{"down", "id2"}); code == 0 {
+		t.Fatal("down succeeded while session remained UNKNOWN")
+	}
+	if !strings.Contains(stderrUnknown.String(), "UNKNOWN") {
+		t.Errorf("stderr = %q, want UNKNOWN state in error", stderrUnknown.String())
+	}
+
+	// STOPPING on first check followed by disappearance on second check must succeed.
+	fcRetry := &fakeClient{
+		sessions: []labctl.Session{runningSession("id3", "lab-box3", "ubuntu-26-04")},
+		listAfterDeleteSeq: [][]labctl.Session{
+			{sessionWithState("id3", "lab-box3", "ubuntu-26-04", "STOPPING")},
+			{},
+		},
+	}
+	appRetry, stdoutRetry, stderrRetry := newTestApp(t, fcRetry, nil)
+	if code := appRetry.Run(context.Background(), []string{"down", "id3"}); code != 0 {
+		t.Fatalf("down failed despite session disappearing on retry: stderr=%s", stderrRetry.String())
+	}
+	if !strings.Contains(stdoutRetry.String(), "Destroyed lab-box3 (id3).") {
+		t.Errorf("stdout = %q, want Destroyed confirmation", stdoutRetry.String())
+	}
+}
+
+func TestInvalidMaxSlotsRejectedAndZeroExplicitlyDisables(t *testing.T) {
+	badCases := []struct {
+		name string
+		env  map[string]string
+		args []string
+	}{
+		{name: "negative flag", args: []string{"up", "--no-connect", "--no-equip", "--max-slots", "-1"}},
+		{name: "malformed flag", args: []string{"up", "--no-connect", "--no-equip", "--max-slots", "abc"}},
+		{name: "negative env", env: map[string]string{"LABRIG_MAX_SLOTS": "-2"}, args: []string{"up", "--no-connect", "--no-equip"}},
+		{name: "malformed env", env: map[string]string{"LABRIG_MAX_SLOTS": "five"}, args: []string{"up", "--no-connect", "--no-equip"}},
+		{name: "ls malformed env", env: map[string]string{"LABRIG_MAX_SLOTS": "bad"}, args: []string{"ls"}},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeClient{startID: "should-not-start"}
+			app, _, stderr := newTestApp(t, fc, tc.env)
+			if code := app.Run(context.Background(), tc.args); code == 0 {
+				t.Fatalf("case %s exited 0, want non-zero error", tc.name)
+			}
+			if len(fc.startedOpts) != 0 {
+				t.Fatalf("case %s called Start despite invalid max-slots", tc.name)
+			}
+			if !strings.Contains(stderr.String(), "non-negative integer") {
+				t.Errorf("stderr = %q, want validation error", stderr.String())
+			}
+		})
+	}
+
+	// --max-slots 0 explicitly disables slot checking even when env sets 1.
+	fc := &fakeClient{
+		sessions: []labctl.Session{runningSession("s1", "lab-1", "ubuntu-26-04")},
+		startID:  "allowed-id",
+	}
+	app, _, stderr := newTestApp(t, fc, map[string]string{"LABRIG_MAX_SLOTS": "1"})
+	if code := app.Run(context.Background(), []string{"up", "--no-connect", "--no-equip", "--max-slots", "0"}); code != 0 {
+		t.Fatalf("--max-slots 0 failed: %s", stderr.String())
+	}
+	if len(fc.startedOpts) != 1 {
+		t.Fatalf("startedOpts = %d, want 1", len(fc.startedOpts))
+	}
+}
+
+func TestConcurrentUpSerializedByLocalLock(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "up.lock")
+	fc := &fakeClient{
+		startAppends: true,
+		startDelay:   40 * time.Millisecond,
+	}
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			app, _, _ := newTestApp(t, fc, map[string]string{"LABRIG_MAX_SLOTS": "1"})
+			app.LockPath = lockPath
+			codes[idx] = app.Run(context.Background(), []string{"up", "--name", "c" + string(rune('1'+idx)), "--no-connect", "--no-equip"})
+		}(i)
+	}
+	wg.Wait()
+
+	successes := 0
+	for _, c := range codes {
+		if c == 0 {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent up successes = %d (codes=%v), want exactly 1", successes, codes)
+	}
+	if len(fc.startedOpts) != 1 {
+		t.Fatalf("Start called %d times, want 1", len(fc.startedOpts))
 	}
 }

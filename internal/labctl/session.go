@@ -66,6 +66,16 @@ func (s Session) IsActive() bool {
 	}
 }
 
+// IsTerminal reports whether the session is in a known terminal state.
+func (s Session) IsTerminal() bool {
+	switch s.State() {
+	case "STOPPED", "TERMINATED", "DESTROYED", "DELETED":
+		return true
+	default:
+		return false
+	}
+}
+
 // DisplayName returns the session title when set, otherwise its playground slug + short ID.
 func (s Session) DisplayName() string {
 	if strings.TrimSpace(s.Title) != "" {

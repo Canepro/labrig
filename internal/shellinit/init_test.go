@@ -96,6 +96,9 @@ func TestBashKubeAliasesBehavior(t *testing.T) {
 		{call: `kexec my-pod`, want: "exec|-it|my-pod|--|sh"},
 		{call: `kexec my-pod bash`, want: "exec|-it|my-pod|--|bash"},
 		{call: `kexec prod my-pod bash`, want: "exec|-it|-n|prod|my-pod|--|bash"},
+		{call: `kexec prod my-pod -- sh -c "echo hi there"`, want: "exec|-it|-n|prod|my-pod|--|sh|-c|echo hi there"},
+		{call: `kexec -n prod my-pod`, want: "exec|-it|-n|prod|my-pod|--|sh"},
+		{call: `kexec -n prod my-pod --`, want: "exec|-it|-n|prod|my-pod|--|sh"},
 		{call: `kexec -n prod my-pod sh -c "echo hi there"`, want: "exec|-it|-n|prod|my-pod|--|sh|-c|echo hi there"},
 		{call: `kexec my-pod -- sh -c "echo hi there"`, want: "exec|-it|my-pod|--|sh|-c|echo hi there"},
 	}
@@ -112,5 +115,182 @@ func TestBashKubeAliasesBehavior(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s -> %q, want %q", tc.call, got, tc.want)
 		}
+	}
+}
+
+func TestPwshKubeAliasesBehavior(t *testing.T) {
+	pwshPath, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not found on PATH")
+	}
+
+	pwshInit, err := Render("pwsh", "labrig", true)
+	if err != nil {
+		t.Fatalf("Render(pwsh) error: %v", err)
+	}
+	tmp := t.TempDir()
+	initFile := filepath.Join(tmp, "init.ps1")
+	if err := os.WriteFile(initFile, []byte(pwshInit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		call string
+		want string
+	}{
+		{call: `klogs my-pod`, want: "logs|-f|my-pod"},
+		{call: `klogs my-pod --tail=50`, want: "logs|-f|my-pod|--tail=50"},
+		{call: `klogs prod my-pod --tail=50`, want: "logs|-n|prod|-f|my-pod|--tail=50"},
+		{call: `klogs -n prod my-pod --since=5m`, want: "logs|-n|prod|-f|my-pod|--since=5m"},
+		{call: `kexec my-pod`, want: "exec|-it|my-pod|--|sh"},
+		{call: `kexec my-pod bash`, want: "exec|-it|my-pod|--|bash"},
+		{call: `kexec prod my-pod bash`, want: "exec|-it|-n|prod|my-pod|--|bash"},
+		{call: `kexec prod my-pod -- sh -c 'echo hi there'`, want: "exec|-it|-n|prod|my-pod|--|sh|-c|echo hi there"},
+		{call: `kexec -n prod my-pod`, want: "exec|-it|-n|prod|my-pod|--|sh"},
+		{call: `kexec -n prod my-pod --`, want: "exec|-it|-n|prod|my-pod|--|sh"},
+		{call: `kexec -n prod my-pod sh -c 'echo hi there'`, want: "exec|-it|-n|prod|my-pod|--|sh|-c|echo hi there"},
+		{call: `kexec my-pod -- sh -c 'echo hi there'`, want: "exec|-it|my-pod|--|sh|-c|echo hi there"},
+	}
+
+	for _, tc := range cases {
+		script := "Get-Content -Path '" + strings.ReplaceAll(initFile, "'", "''") + "' | Out-String | Invoke-Expression; " +
+			"function kubectl { ($args -join '|') }; " + tc.call
+		out, err := exec.Command(pwshPath, "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+		if err != nil {
+			t.Errorf("%s failed: %v (%s)", tc.call, err, out)
+			continue
+		}
+		got := strings.TrimSpace(string(out))
+		if got != tc.want {
+			t.Errorf("%s -> %q, want %q", tc.call, got, tc.want)
+		}
+	}
+}
+
+func TestBootstrapIncrementalToolsMarkersAndSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bootstrap.sh test runs on POSIX hosts")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found on PATH")
+	}
+
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	xdgConfig := filepath.Join(tmp, "config dir with spaces")
+	xdgData := filepath.Join(tmp, "data dir with spaces")
+	localBin := filepath.Join(homeDir, ".local", "bin")
+	shimsDir := filepath.Join(xdgData, "mise", "shims")
+	for _, d := range []string{localBin, shimsDir, xdgConfig} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create a symlinked .bashrc pointing to a real dotfiles target.
+	realBashrc := filepath.Join(tmp, "dotfiles-bashrc")
+	if err := os.WriteFile(realBashrc, []byte("# existing user config\nexport FOO=bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBashrc := filepath.Join(homeDir, ".bashrc")
+	if err := os.Symlink(realBashrc, symlinkBashrc); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate mise: `mise install` creates executable shims for every key in labrig.toml.
+	fakeMise := filepath.Join(localBin, "mise")
+	miseScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "install" ]; then
+  conf="${XDG_CONFIG_HOME}/mise/conf.d/labrig.toml"
+  shims="${XDG_DATA_HOME}/mise/shims"
+  mkdir -p "$shims"
+  while IFS= read -r line; do
+    case "$line" in
+      \"*\"*=*\"*\")
+        key="${line#\"}"
+        key="${key%%\"*}"
+        printf '#!/usr/bin/env bash\necho %s\n' "$key" > "$shims/$key"
+        chmod +x "$shims/$key"
+        ;;
+    esac
+  done < "$conf"
+fi
+`
+	if err := os.WriteFile(fakeMise, []byte(miseScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	bootFile := filepath.Join(tmp, "bootstrap.sh")
+	if err := os.WriteFile(bootFile, []byte(labrig.BootstrapScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runBoot := func(specs string) ([]byte, error) {
+		cmd := exec.Command(bashPath, bootFile)
+		cmd.Env = []string{
+			"HOME=" + homeDir,
+			"XDG_CONFIG_HOME=" + xdgConfig,
+			"XDG_DATA_HOME=" + xdgData,
+			"PATH=" + localBin + ":/usr/bin:/bin",
+			"LABRIG_TOOL_SPECS=" + specs,
+			"LABRIG_ALIASES_B64=IyBhbGlhc2VzCg==",
+		}
+		return cmd.CombinedOutput()
+	}
+
+	// Run 1: install alpha.
+	if out, err := runBoot("alpha|alpha|latest\n"); err != nil {
+		t.Fatalf("bootstrap run 1 failed: %v\n%s", err, out)
+	}
+	confPath := filepath.Join(xdgConfig, "mise", "conf.d", "labrig.toml")
+	conf1, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatalf("read conf after run 1: %v", err)
+	}
+	if !strings.Contains(string(conf1), `"alpha" = "latest"`) {
+		t.Fatalf("run 1 conf missing alpha:\n%s", conf1)
+	}
+
+	// Run 2: request alpha + beta after alpha shim already exists; alpha must stay in labrig.toml.
+	if out, err := runBoot("alpha|alpha|latest\nbeta|beta|latest\n"); err != nil {
+		t.Fatalf("bootstrap run 2 failed: %v\n%s", err, out)
+	}
+	conf2, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatalf("read conf after run 2: %v", err)
+	}
+	if !strings.Contains(string(conf2), `"alpha" = "latest"`) || !strings.Contains(string(conf2), `"beta" = "latest"`) {
+		t.Fatalf("run 2 dropped previously managed tool:\n%s", conf2)
+	}
+
+	// Symlinked .bashrc must remain a symlink and update the real target.
+	fi, err := os.Lstat(symlinkBashrc)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".bashrc symlink was broken: mode=%v err=%v", fi.Mode(), err)
+	}
+	rcContent, err := os.ReadFile(realBashrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rcContent), "export FOO=bar") || !strings.Contains(string(rcContent), "# >>> labrig >>>") {
+		t.Fatalf("real bashrc missing user config or labrig block:\n%s", rcContent)
+	}
+
+	// Unbalanced opening marker must fail closed and leave the file untouched.
+	brokenContent := "# top\n# >>> labrig >>>\nexport KEEP_ME=1\n"
+	if err := os.WriteFile(realBashrc, []byte(brokenContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runBoot("alpha|alpha|latest\n"); err == nil {
+		t.Fatalf("expected failure on unbalanced markers, got success:\n%s", out)
+	}
+	afterBroken, err := os.ReadFile(realBashrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBroken) != brokenContent {
+		t.Fatalf("unbalanced marker run modified user bashrc:\ngot:  %q\nwant: %q", string(afterBroken), brokenContent)
 	}
 }

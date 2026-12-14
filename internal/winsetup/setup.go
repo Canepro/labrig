@@ -198,8 +198,21 @@ func FormatPlan(plan SetupPlan) string {
 
 	if plan.HasScoop {
 		b.WriteString("3. Windows-only extras via Scoop (no admin):\n")
-		b.WriteString("   scoop bucket add extras\n")
-		b.WriteString("   scoop install pwsh git azure-cli extras/mobaxterm\n\n")
+		var scoopPkgs []string
+		needsExtras := false
+		for _, tool := range WindowsOnlyTools() {
+			if tool.ScoopPkg == "" {
+				continue
+			}
+			scoopPkgs = append(scoopPkgs, tool.ScoopPkg)
+			if strings.HasPrefix(tool.ScoopPkg, "extras/") {
+				needsExtras = true
+			}
+		}
+		if needsExtras {
+			b.WriteString("   scoop bucket add extras\n")
+		}
+		fmt.Fprintf(&b, "   scoop install %s\n\n", strings.Join(scoopPkgs, " "))
 	} else {
 		b.WriteString("3. Windows-only extras (Scoop not found; portable fallback under ~/Tools):\n")
 		if len(plan.PortableFound) == 0 {
@@ -217,6 +230,6 @@ func FormatPlan(plan SetupPlan) string {
 	}
 
 	b.WriteString("4. Enable labrig + kubectl aliases in your PowerShell $PROFILE:\n")
-	b.WriteString("   labrig init pwsh | Invoke-Expression\n")
+	b.WriteString("   labrig init pwsh | Out-String | Invoke-Expression\n")
 	return b.String()
 }

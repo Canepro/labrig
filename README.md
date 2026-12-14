@@ -34,7 +34,7 @@ eval "$(labrig init zsh)"   # or bash
 PowerShell 7+ (`$PROFILE`):
 
 ```powershell
-labrig init pwsh | Invoke-Expression
+labrig init pwsh | Out-String | Invoke-Expression
 ```
 
 This defines:
@@ -78,7 +78,7 @@ Inside any Ubuntu, Debian, Fedora, Docker, or K3s playground without `labrig` in
 curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | bash
 
 # Include extra profiles:
-LABRIG_WITH=k8s,dev curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Canepro/labrig/main/bootstrap.sh | LABRIG_WITH=k8s,dev bash
 ```
 
 Note: prebuilt `mise` binaries target standard glibc Linux distributions. On Alpine (`musl`) or NixOS, `bootstrap.sh` exits early with a clear message instead of failing halfway through.
@@ -110,7 +110,7 @@ labrig mise-config --with k8s,dev
 | `LABRIG_DEFAULT_WITH` | `k8s` | Default extra profiles for `up`, `equip`, and `setup` |
 | `LABRIG_DEFAULT_PLAYGROUND` | `ubuntu-26-04` | Default playground slug when `labrig up` is called with no argument |
 
-`labrig` never forwards your SSH agent (`--forward-agent`) and never writes secrets or credentials to playgrounds.
+`labrig` never forwards your SSH agent (`--forward-agent`) and never writes secrets or credentials to playgrounds. Passing `--protect-prefix` adds to `LABRIG_PROTECTED_PREFIXES` rather than replacing it. Local `labrig up` capacity checks are serialized with a local lockfile; concurrent launches from separate hosts against the same account remain subject to server-side concurrency.
 
 ## No-admin Windows setup
 

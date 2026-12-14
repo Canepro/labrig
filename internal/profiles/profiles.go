@@ -92,9 +92,10 @@ func ResolvePlaygroundSlug(input string) (string, error) {
 }
 
 // AutoProfilesForPlayground returns extra profiles automatically layered on
-// top of core for specific playground types (e.g. k8s tools on k3s playgrounds).
+// top of core for specific playground types (e.g. k8s tools on k3s/k8s-* playgrounds).
 func AutoProfilesForPlayground(slug string) []string {
-	if k8sPlaygrounds[strings.ToLower(strings.TrimSpace(slug))] {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if k8sPlaygrounds[s] || strings.HasPrefix(s, "k8s-") || strings.HasPrefix(s, "k3s-") || strings.HasPrefix(s, "k0s-") {
 		return []string{"k8s"}
 	}
 	return nil

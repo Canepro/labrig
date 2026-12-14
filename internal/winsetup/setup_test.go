@@ -42,8 +42,8 @@ func TestDiscoverPortableTools(t *testing.T) {
 	// Create PortableGit layout with extra DLL dirs.
 	for _, rel := range []string{
 		"git/cmd/git.exe",
-		"git/mingw64/bin/placeholder",
-		"git/usr/bin/placeholder",
+		"git/mingw64/bin/libcurl.dll",
+		"git/usr/bin/env.exe",
 		"MobaXterm/MobaXterm_Personal_25.3.exe",
 	} {
 		p := filepath.Join(toolsRoot, filepath.FromSlash(rel))
@@ -71,5 +71,22 @@ func TestDiscoverPortableTools(t *testing.T) {
 	moba := byName["MobaXterm"]
 	if !moba.GUIOnly || len(moba.PathDirs) != 0 {
 		t.Errorf("MobaXterm = %+v, want GUIOnly=true and zero PathDirs", moba)
+	}
+}
+
+func TestFormatPlanUsesCatalogScoopPkgsAndPwshOutString(t *testing.T) {
+	plan, err := BuildPlan(t.TempDir(), true, true, nil)
+	if err != nil {
+		t.Fatalf("BuildPlan error: %v", err)
+	}
+	rendered := FormatPlan(plan)
+	if !strings.Contains(rendered, "scoop bucket add extras") {
+		t.Errorf("FormatPlan missing scoop extras bucket:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "scoop install pwsh git azure-cli extras/mobaxterm") {
+		t.Errorf("FormatPlan missing catalog-generated scoop install command:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "labrig init pwsh | Out-String | Invoke-Expression") {
+		t.Errorf("FormatPlan missing Out-String PowerShell init pipeline:\n%s", rendered)
 	}
 }

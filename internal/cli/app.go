@@ -42,30 +42,66 @@ var validIDEs = map[string]bool{
 
 // App holds injectable runtime dependencies for the CLI.
 type App struct {
-	Client   labctl.Client
-	Stdout   io.Writer
-	Stderr   io.Writer
-	Getenv   func(string) string
-	Now      func() time.Time
-	GOOS     string
-	BinName  string
-	HomeDir  func() (string, error)
-	LookPath func(string) (string, error)
+	Client                 labctl.Client
+	Stdout                 io.Writer
+	Stderr                 io.Writer
+	Getenv                 func(string) string
+	Now                    func() time.Time
+	Sleep                  func(context.Context, time.Duration) error
+	GOOS                   string
+	BinName                string
+	HomeDir                func() (string, error)
+	LookPath               func(string) (string, error)
+	LockPath               string
+	DestroyConfirmAttempts int
+	DestroyConfirmInterval time.Duration
 }
 
 // NewApp returns an App wired to the real environment and labctl binary.
 func NewApp() *App {
 	return &App{
-		Client:   labctl.NewExecClient(os.Getenv("LABRIG_LABCTL_BIN")),
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
-		Getenv:   os.Getenv,
-		Now:      time.Now,
-		GOOS:     runtime.GOOS,
-		BinName:  "labrig",
-		HomeDir:  os.UserHomeDir,
-		LookPath: exec.LookPath,
+		Client:                 labctl.NewExecClient(os.Getenv("LABRIG_LABCTL_BIN")),
+		Stdout:                 os.Stdout,
+		Stderr:                 os.Stderr,
+		Getenv:                 os.Getenv,
+		Now:                    time.Now,
+		Sleep:                  contextSleep,
+		GOOS:                   runtime.GOOS,
+		BinName:                "labrig",
+		HomeDir:                os.UserHomeDir,
+		LookPath:               exec.LookPath,
+		DestroyConfirmAttempts: 5,
+		DestroyConfirmInterval: time.Second,
 	}
+}
+
+func contextSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// csvListFlag collects repeatable comma-separated flag values so CLI flags
+// extend environment defaults instead of replacing them.
+type csvListFlag struct {
+	values []string
+}
+
+func (f *csvListFlag) String() string {
+	return strings.Join(f.values, ",")
+}
+
+func (f *csvListFlag) Set(raw string) error {
+	f.values = append(f.values, labctl.ParseCSV(raw)...)
+	return nil
 }
 
 // Run dispatches the CLI arguments and returns a process exit code.
@@ -120,20 +156,64 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	return 0
 }
 
-func (a *App) defaultMaxSlots() int {
+func (a *App) resolveMaxSlots(flagRaw string, flagSet bool) (int, error) {
+	if flagSet {
+		trimmed := strings.TrimSpace(flagRaw)
+		n, err := strconv.Atoi(trimmed)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid --max-slots %q: must be a non-negative integer (0 disables)", flagRaw)
+		}
+		return n, nil
+	}
 	raw := strings.TrimSpace(a.Getenv("LABRIG_MAX_SLOTS"))
 	if raw == "" {
-		return 0
+		return 0, nil
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 0 {
-		return 0
+		return 0, fmt.Errorf("invalid LABRIG_MAX_SLOTS=%q: must be a non-negative integer (0 disables)", raw)
 	}
-	return n
+	return n, nil
 }
 
-func (a *App) defaultProtectedPrefixes() string {
-	return strings.TrimSpace(a.Getenv("LABRIG_PROTECTED_PREFIXES"))
+func (a *App) resolveProtectedPrefixes(extra []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	addAll := func(items []string) {
+		for _, item := range items {
+			key := strings.ToLower(strings.TrimSpace(item))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, item)
+		}
+	}
+	addAll(labctl.ParseCSV(a.Getenv("LABRIG_PROTECTED_PREFIXES")))
+	addAll(extra)
+	return out
+}
+
+func (a *App) slotLockPath() string {
+	if a.LockPath != "" {
+		return a.LockPath
+	}
+	if a.HomeDir != nil {
+		if home, err := a.HomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".cache", "labrig", "up.lock")
+		}
+	}
+	return filepath.Join(os.TempDir(), "labrig-up.lock")
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
 }
 
 func (a *App) cmdUp(ctx context.Context, args []string) error {
@@ -150,9 +230,10 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		noConnFlag   = fs.Bool("no-connect", false, "start and equip without opening SSH, browser, or IDE")
 		forceFlag    = fs.Bool("force", false, "install all profile tools even if a binary is already on PATH")
 		dryRunFlag   = fs.Bool("dry-run", false, "print the launch and tool plan without calling labctl")
-		maxSlotsFlag = fs.Int("max-slots", a.defaultMaxSlots(), "refuse launch when active sessions >= max-slots (0 disables; env LABRIG_MAX_SLOTS)")
-		protectFlag  = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes (env LABRIG_PROTECTED_PREFIXES)")
+		maxSlotsFlag = fs.String("max-slots", "", "refuse launch when active sessions >= max-slots (0 disables; env LABRIG_MAX_SLOTS)")
+		protectFlag  csvListFlag
 	)
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.StringVar(nameFlag, "n", "", "shorthand for --name")
 	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
 	fs.Usage = func() {
@@ -174,6 +255,11 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 	}
 	if fs.NArg() > 1 {
 		return fmt.Errorf("expected at most one playground name, got %d", fs.NArg())
+	}
+
+	maxSlots, err := a.resolveMaxSlots(*maxSlotsFlag, flagWasSet(fs, "max-slots"))
+	if err != nil {
+		return err
 	}
 
 	rawSlug := a.Getenv("LABRIG_DEFAULT_PLAYGROUND")
@@ -203,7 +289,7 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		return errors.New("choose at most one of --open, --ide, or --no-connect")
 	}
 
-	protected := labctl.ParseCSV(*protectFlag)
+	protected := a.resolveProtectedPrefixes(protectFlag.values)
 	title, err := buildSessionTitle(*nameFlag, slug, a.Now())
 	if err != nil {
 		return err
@@ -223,8 +309,8 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.Stdout, "  Playground: %s\n", slug)
 		fmt.Fprintf(a.Stdout, "  Title:      %s\n", title)
 		fmt.Fprintf(a.Stdout, "  Equip:      %v (force=%v, tools=%d)\n", !*noEquipFlag, *forceFlag, len(tools))
-		if *maxSlotsFlag > 0 {
-			fmt.Fprintf(a.Stdout, "  Max slots:  %d\n", *maxSlotsFlag)
+		if maxSlots > 0 {
+			fmt.Fprintf(a.Stdout, "  Max slots:  %d\n", maxSlots)
 		}
 		if !*noEquipFlag {
 			fmt.Fprintf(a.Stdout, "\n%s", profiles.RenderMiseTOML(tools))
@@ -232,21 +318,7 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		return nil
 	}
 
-	if *maxSlotsFlag > 0 {
-		sessions, err := a.Client.List(ctx, false)
-		if err != nil {
-			return err
-		}
-		if err := labctl.CheckCapacity(sessions, *maxSlotsFlag); err != nil {
-			return err
-		}
-	}
-
-	fmt.Fprintf(a.Stdout, "Starting %s (%s)...\n", slug, title)
-	id, err := a.Client.Start(ctx, labctl.StartOptions{
-		Playground: slug,
-		Title:      title,
-	})
+	id, err := a.startWithCapacityLock(ctx, slug, title, maxSlots)
 	if err != nil {
 		return err
 	}
@@ -278,6 +350,30 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 	}
 }
 
+func (a *App) startWithCapacityLock(ctx context.Context, slug, title string, maxSlots int) (string, error) {
+	if maxSlots > 0 {
+		unlock, err := acquireSlotLock(ctx, a.slotLockPath(), defaultLockTimeout)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+
+		sessions, err := a.Client.List(ctx, false)
+		if err != nil {
+			return "", err
+		}
+		if err := labctl.CheckCapacity(sessions, maxSlots); err != nil {
+			return "", err
+		}
+	}
+
+	fmt.Fprintf(a.Stdout, "Starting %s (%s)...\n", slug, title)
+	return a.Client.Start(ctx, labctl.StartOptions{
+		Playground: slug,
+		Title:      title,
+	})
+}
+
 func (a *App) cmdEquip(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("equip", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -287,8 +383,9 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 		userFlag    = fs.String("user", "", "SSH user inside the playground")
 		forceFlag   = fs.Bool("force", false, "install all profile tools even if a binary is already on PATH")
 		dryRunFlag  = fs.Bool("dry-run", false, "print the equip plan without running SSH")
-		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes (env LABRIG_PROTECTED_PREFIXES)")
+		protectFlag csvListFlag
 	)
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "Usage: labrig equip [session] [flags]\n\nInstall your mise tools and kubectl aliases into an already-running playground over labctl ssh.\n\nFlags:\n")
@@ -312,7 +409,7 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	protected := labctl.ParseCSV(*protectFlag)
+	protected := a.resolveProtectedPrefixes(protectFlag.values)
 	query := ""
 	if fs.NArg() == 1 {
 		query = fs.Arg(0)
@@ -372,8 +469,9 @@ func (a *App) cmdSSH(ctx context.Context, args []string) error {
 	var (
 		machineFlag = fs.String("machine", "", "target machine inside the playground")
 		userFlag    = fs.String("user", "", "SSH user inside the playground")
-		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes")
+		protectFlag csvListFlag
 	)
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.StringVar(machineFlag, "m", "", "shorthand for --machine")
 	fs.StringVar(userFlag, "u", "", "shorthand for --user")
 	fs.Usage = func() {
@@ -401,7 +499,7 @@ func (a *App) cmdSSH(ctx context.Context, args []string) error {
 	if fs.NArg() == 1 {
 		query = fs.Arg(0)
 	}
-	session, err := labctl.ResolveSession(sessions, query, labctl.ParseCSV(*protectFlag), true)
+	session, err := labctl.ResolveSession(sessions, query, a.resolveProtectedPrefixes(protectFlag.values), true)
 	if err != nil {
 		return err
 	}
@@ -414,9 +512,10 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 	var (
 		allFlag      = fs.Bool("all", false, "include stopped and recently terminated playgrounds")
 		jsonFlag     = fs.Bool("json", false, "print machine-readable JSON")
-		maxSlotsFlag = fs.Int("max-slots", a.defaultMaxSlots(), "display slot usage against max-slots (env LABRIG_MAX_SLOTS)")
-		protectFlag  = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes")
+		maxSlotsFlag = fs.String("max-slots", "", "display slot usage against max-slots (0 disables; env LABRIG_MAX_SLOTS)")
+		protectFlag  csvListFlag
 	)
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.BoolVar(allFlag, "a", false, "shorthand for --all")
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "Usage: labrig ls [flags]\n\nList iximiuz playground sessions and active slot usage.\n\nFlags:\n")
@@ -425,12 +524,16 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	maxSlots, err := a.resolveMaxSlots(*maxSlotsFlag, flagWasSet(fs, "max-slots"))
+	if err != nil {
+		return err
+	}
 
 	sessions, err := a.Client.List(ctx, *allFlag)
 	if err != nil {
 		return err
 	}
-	protected := labctl.ParseCSV(*protectFlag)
+	protected := a.resolveProtectedPrefixes(protectFlag.values)
 
 	if *jsonFlag {
 		type item struct {
@@ -464,8 +567,8 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 
 	activeCount := len(labctl.ActiveSessions(sessions))
 	if len(sessions) == 0 {
-		if *maxSlotsFlag > 0 {
-			fmt.Fprintf(a.Stdout, "No active playgrounds (0/%d slots used).\n", *maxSlotsFlag)
+		if maxSlots > 0 {
+			fmt.Fprintf(a.Stdout, "No active playgrounds (0/%d slots used).\n", maxSlots)
 		} else {
 			fmt.Fprintln(a.Stdout, "No active playgrounds.")
 		}
@@ -493,8 +596,8 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 	}
 	_ = tw.Flush()
 
-	if *maxSlotsFlag > 0 {
-		fmt.Fprintf(a.Stdout, "\nActive slots: %d/%d\n", activeCount, *maxSlotsFlag)
+	if maxSlots > 0 {
+		fmt.Fprintf(a.Stdout, "\nActive slots: %d/%d\n", activeCount, maxSlots)
 	}
 	return nil
 }
@@ -502,9 +605,8 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 func (a *App) cmdDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	var (
-		protectFlag = fs.String("protect-prefix", a.defaultProtectedPrefixes(), "comma-separated protected title prefixes that cannot be destroyed")
-	)
+	var protectFlag csvListFlag
+	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "Usage: labrig down <session> [flags]\n\nDestroy a playground session and confirm its removal. Protected prefixes are never destroyed.\n\nFlags:\n")
 		fs.PrintDefaults()
@@ -524,7 +626,7 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	protected := labctl.ParseCSV(*protectFlag)
+	protected := a.resolveProtectedPrefixes(protectFlag.values)
 	session, err := labctl.ResolveSession(sessions, fs.Arg(0), protected, false)
 	if err != nil {
 		return err
@@ -537,19 +639,56 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		return err
 	}
 
-	// Confirm the session is no longer active after destroy.
-	after, err := a.Client.List(ctx, false)
-	if err != nil {
-		return fmt.Errorf("destroy sent for %s, but confirmation check failed: %w", session.ID, err)
-	}
-	for _, s := range labctl.ActiveSessions(after) {
-		if s.ID == session.ID {
-			return fmt.Errorf("destroy not confirmed: %s (%s) is still listed as %s", session.DisplayName(), session.ID, s.State())
-		}
+	if err := a.confirmDestroyed(ctx, session); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(a.Stdout, "Destroyed %s (%s).\n", session.DisplayName(), session.ID)
 	return nil
+}
+
+// confirmDestroyed polls the active listing with bounded retries and requires the
+// destroyed session ID to either disappear from List(false) or reach a known
+// terminal state. Transitional or unknown states (e.g. STOPPING, UNKNOWN) are not
+// treated as confirmed removal.
+func (a *App) confirmDestroyed(ctx context.Context, session labctl.Session) error {
+	attempts := a.DestroyConfirmAttempts
+	if attempts <= 0 {
+		attempts = 1
+	}
+	interval := a.DestroyConfirmInterval
+	sleepFn := a.Sleep
+	if sleepFn == nil {
+		sleepFn = contextSleep
+	}
+
+	var lastState string
+	for attempt := 0; attempt < attempts; attempt++ {
+		after, err := a.Client.List(ctx, false)
+		if err != nil {
+			return fmt.Errorf("destroy sent for %s, but confirmation check failed: %w", session.ID, err)
+		}
+		found := false
+		for _, s := range after {
+			if s.ID == session.ID {
+				if s.IsTerminal() {
+					return nil
+				}
+				found = true
+				lastState = s.State()
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+		if attempt+1 < attempts {
+			if err := sleepFn(ctx, interval); err != nil {
+				return fmt.Errorf("destroy sent for %s, but confirmation wait interrupted: %w", session.ID, err)
+			}
+		}
+	}
+	return fmt.Errorf("destroy not confirmed: %s (%s) is still listed as %s", session.DisplayName(), session.ID, lastState)
 }
 
 func (a *App) cmdCatalog(ctx context.Context, args []string) error {

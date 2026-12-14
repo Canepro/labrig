@@ -30,6 +30,9 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      - name: Verify PowerShell is available for alias tests
+        run: pwsh --version
+
       - name: Go tests
         run: go test -race -count=1 ./...
 
