@@ -217,36 +217,54 @@ func CheckCapacity(sessions []Session, maxSlots int) error {
 	return fmt.Errorf("playground slot limit reached (%d/%d active: %s); destroy a session or wait for a slot", len(occupied), maxSlots, strings.Join(names, ", "))
 }
 
-// ResolveLiveSession resolves a target for destructive operations against the
-// full session list: it prefers exact matches (ID, title, or "lab-"+title)
-// among non-terminal sessions, rejects exact matches that are already terminal
-// before falling back to prefix matching (so a destroyed "lab-cluster" cannot
-// redirect `down cluster` to a live "lab-cluster-prod"), and only then allows a
-// unique prefix match among non-terminal sessions.
-func ResolveLiveSession(allSessions []Session, query string, protectedPrefixes []string) (Session, error) {
+// ResolveDestroyTarget resolves a non-terminal session for destructive operations
+// using strict matching only: exact ID, exact title, exact "lab-"+query title,
+// or a unique hex ID prefix of at least 8 characters (matching `labrig ls`).
+// Title prefix fallback is intentionally disallowed so a stale or expired name
+// (e.g. `down cluster`) can never redirect destruction to an unrelated session
+// such as `lab-cluster-prod`.
+func ResolveDestroyTarget(sessions []Session, query string) (Session, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return Session{}, fmt.Errorf("session name or ID is required")
 	}
 
-	live := NonTerminalSessions(allSessions)
+	live := NonTerminalSessions(sessions)
 	if s, matched, err := resolveExactSession(live, q); matched || err != nil {
 		return s, err
 	}
 
-	var terminal []Session
-	for _, s := range allSessions {
-		if s.IsTerminal() {
-			terminal = append(terminal, s)
+	if len(q) >= 8 && isHexString(q) {
+		ql := strings.ToLower(q)
+		var idMatches []Session
+		for _, s := range live {
+			if strings.HasPrefix(strings.ToLower(s.ID), ql) {
+				idMatches = append(idMatches, s)
+			}
+		}
+		if len(idMatches) == 1 {
+			return idMatches[0], nil
+		}
+		if len(idMatches) > 1 {
+			names := make([]string, 0, len(idMatches))
+			for _, s := range idMatches {
+				names = append(names, fmt.Sprintf("%s [%s]", s.DisplayName(), shortID(s.ID)))
+			}
+			return Session{}, fmt.Errorf("ambiguous ID prefix %q (%s); pass a longer ID", q, strings.Join(names, ", "))
 		}
 	}
-	if s, matched, err := resolveExactSession(terminal, q); err != nil {
-		return Session{}, fmt.Errorf("session %q matches only terminated sessions; specify an active session name or ID", q)
-	} else if matched {
-		return Session{}, fmt.Errorf("session %q (%s) is already %s; pass the name or ID of an active session", s.DisplayName(), s.ID, s.State())
-	}
 
-	return ResolveSession(live, q, protectedPrefixes, false)
+	return Session{}, fmt.Errorf("no active playground matching %q (pass the exact name, full ID, or 8+ char ID prefix from 'labrig ls')", q)
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func resolveExactSession(sessions []Session, q string) (Session, bool, error) {

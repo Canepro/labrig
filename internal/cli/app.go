@@ -659,12 +659,12 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		return errors.New("specify the session name or ID to destroy (run 'labrig ls' to list active sessions)")
 	}
 
-	sessions, err := a.Client.List(ctx, true)
+	sessions, err := a.Client.List(ctx, false)
 	if err != nil {
 		return err
 	}
 	protected := a.resolveProtectedPrefixes(protectFlag.values)
-	session, err := labctl.ResolveLiveSession(sessions, fs.Arg(0), protected)
+	session, err := labctl.ResolveDestroyTarget(sessions, fs.Arg(0))
 	if err != nil {
 		return err
 	}

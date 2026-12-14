@@ -43,9 +43,21 @@ type sshRunCall struct {
 	stdin      string
 }
 
-func (f *fakeClient) List(_ context.Context, _ bool) ([]labctl.Session, error) {
+func (f *fakeClient) List(_ context.Context, all bool) ([]labctl.Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	filter := func(in []labctl.Session) []labctl.Session {
+		if all {
+			return append([]labctl.Session(nil), in...)
+		}
+		var out []labctl.Session
+		for _, s := range in {
+			if !s.IsTerminal() {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
 	if f.destroyCount > 0 {
 		if len(f.listAfterDeleteSeq) > 0 {
 			idx := f.postDeleteReads
@@ -53,13 +65,13 @@ func (f *fakeClient) List(_ context.Context, _ bool) ([]labctl.Session, error) {
 				idx = len(f.listAfterDeleteSeq) - 1
 			}
 			f.postDeleteReads++
-			return append([]labctl.Session(nil), f.listAfterDeleteSeq[idx]...), nil
+			return filter(f.listAfterDeleteSeq[idx]), nil
 		}
 		if f.listAfterDelete != nil {
-			return append([]labctl.Session(nil), f.listAfterDelete...), nil
+			return filter(f.listAfterDelete), nil
 		}
 	}
-	return append([]labctl.Session(nil), f.sessions...), nil
+	return filter(f.sessions), nil
 }
 
 func (f *fakeClient) Start(_ context.Context, opts labctl.StartOptions) (string, error) {
@@ -383,22 +395,49 @@ func TestDownIgnoresTerminatedTwinsWithReusedTitle(t *testing.T) {
 		t.Fatalf("destroyedIDs = %v, want [new222]", fc.destroyedIDs)
 	}
 
-	// Destroyed "lab-cluster" alongside live "lab-cluster-prod" must NOT redirect `down cluster` to lab-cluster-prod.
-	fcNoRedirect := &fakeClient{
-		sessions: []labctl.Session{
-			sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
-			runningSession("prod222", "lab-cluster-prod", "k3s"),
+	// Even after destroyed "lab-cluster" ages out of provider history, `down cluster`
+	// must NOT fuzzy-prefix-match live "lab-cluster-prod".
+	for _, tc := range []struct {
+		name     string
+		sessions []labctl.Session
+	}{
+		{
+			name: "with destroyed twin present",
+			sessions: []labctl.Session{
+				sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
+				runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s"),
+			},
 		},
+		{
+			name: "after destroyed twin expired from history",
+			sessions: []labctl.Session{
+				runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcNoRedirect := &fakeClient{sessions: tc.sessions}
+			appNoRedirect, _, _ := newTestApp(t, fcNoRedirect, nil)
+			if code := appNoRedirect.Run(context.Background(), []string{"down", "cluster"}); code == 0 {
+				t.Fatal("down cluster redirected to lab-cluster-prod")
+			}
+			if len(fcNoRedirect.destroyedIDs) != 0 {
+				t.Fatalf("Destroy called on unrelated live session: %v", fcNoRedirect.destroyedIDs)
+			}
+		})
 	}
-	appNoRedirect, _, stderrNoRedirect := newTestApp(t, fcNoRedirect, nil)
-	if code := appNoRedirect.Run(context.Background(), []string{"down", "cluster"}); code == 0 {
-		t.Fatal("down cluster redirected to lab-cluster-prod despite exact destroyed lab-cluster")
+
+	// Unique 10-char hex short ID from `labrig ls` still works cleanly for down.
+	fcShortID := &fakeClient{
+		sessions:        []labctl.Session{runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s")},
+		listAfterDelete: []labctl.Session{},
 	}
-	if len(fcNoRedirect.destroyedIDs) != 0 {
-		t.Fatalf("Destroy called on unrelated live session: %v", fcNoRedirect.destroyedIDs)
+	appShortID, _, stderrShortID := newTestApp(t, fcShortID, nil)
+	if code := appShortID.Run(context.Background(), []string{"down", "6b1f44a2a2"}); code != 0 {
+		t.Fatalf("down by 10-char short ID failed: %s", stderrShortID.String())
 	}
-	if !strings.Contains(stderrNoRedirect.String(), "already DESTROYED") {
-		t.Errorf("stderr = %q, want already DESTROYED error", stderrNoRedirect.String())
+	if len(fcShortID.destroyedIDs) != 1 || fcShortID.destroyedIDs[0] != "6b1f44a2a262bea85e927d9c" {
+		t.Fatalf("destroyedIDs = %v, want full ID", fcShortID.destroyedIDs)
 	}
 
 	// Only a dead session remaining must NOT be destroyed again.
