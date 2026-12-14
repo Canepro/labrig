@@ -117,6 +117,19 @@ func TestBashKubeAliasesBehavior(t *testing.T) {
 			t.Errorf("%s -> %q, want %q", tc.call, got, tc.want)
 		}
 	}
+
+	// Interactive bash with `set -eu` must source cleanly even when `complete`
+	// is disabled or kubectl completion emits failing code.
+	compStubDir := t.TempDir()
+	compKubectl := filepath.Join(compStubDir, "kubectl")
+	if err := os.WriteFile(compKubectl, []byte("#!/usr/bin/env bash\nif [ \"$1\" = \"completion\" ]; then echo 'complete -F __start_kubectl kubectl; __start_kubectl() { :; }'; exit 0; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmdNoComplete := exec.Command(bashPath, "-ic", "set -eu; enable -n complete; source "+initFile+"; echo ok")
+	cmdNoComplete.Env = append(os.Environ(), "PATH="+compStubDir+":"+os.Getenv("PATH"))
+	if out, err := cmdNoComplete.CombinedOutput(); err != nil || !strings.Contains(string(out), "ok") {
+		t.Fatalf("interactive bash without complete under set -eu failed: %v (%s)", err, out)
+	}
 }
 
 func TestPwshKubeAliasesBehavior(t *testing.T) {

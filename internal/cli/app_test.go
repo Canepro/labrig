@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -557,20 +558,37 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 	}
 
 	// Execute the real generated BuildCheckScript locally against a fake home/PATH
-	// to verify POSIX sh syntax, base64 decode, and mise vs system source detection.
+	// Run the generated probe locally with a fake HOME/PATH/mise stub to verify:
+	// - POSIX sh syntax and base64 decode
+	// - system vs real mise-installed binary detection
+	// - stale mise shim is reported as missing (not installed)
+	// - full expected tool set verification (no silent truncation)
 	tmp := t.TempDir()
 	sysBin := filepath.Join(tmp, "sysbin")
-	miseShims := filepath.Join(tmp, "home", ".local", "share", "mise", "shims")
+	miseData := filepath.Join(tmp, "home", ".local", "share", "mise")
+	miseShims := filepath.Join(miseData, "shims")
+	miseInstalls := filepath.Join(miseData, "installs", "tmux", "3.8a", "bin")
 	localBin := filepath.Join(tmp, "home", ".local", "bin")
-	for _, d := range []string{sysBin, miseShims, localBin} {
+	for _, d := range []string{sysBin, miseShims, miseInstalls, localBin} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, bin := range []string{filepath.Join(sysBin, "jq"), filepath.Join(miseShims, "tmux"), filepath.Join(localBin, "mise")} {
+	tmuxReal := filepath.Join(miseInstalls, "tmux")
+	for _, bin := range []string{
+		filepath.Join(sysBin, "jq"),
+		filepath.Join(miseShims, "tmux"),
+		filepath.Join(miseShims, "trivy"), // stale shim: no backing install in fake mise
+		tmuxReal,
+	} {
 		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Fake mise reports only real backing installs via `mise which <bin>`.
+	fakeMise := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"which\" ] && [ \"$2\" = \"tmux\" ]; then\n  printf '%%s\\n' '%s'\n  exit 0\nfi\nexit 1\n", tmuxReal)
+	if err := os.WriteFile(filepath.Join(localBin, "mise"), []byte(fakeMise), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	confPath := filepath.Join(tmp, "home", ".config", "mise", "conf.d", "labrig.toml")
 	if err := os.MkdirAll(filepath.Dir(confPath), 0o755); err != nil {
@@ -580,25 +598,37 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	probeTools := []profiles.ToolSpec{
-		{MiseKey: "jq", Binary: "jq", Version: "latest", Profile: "core"},
-		{MiseKey: "tmux", Binary: "tmux", Version: "latest", Profile: "ops"},
-		{MiseKey: "trivy", Binary: "trivy", Version: "latest", Profile: "ops"},
+	// Hermetic PATH with only jq, base64, and head so host binaries in /usr/bin
+	// (such as host tmux/rg/fzf) cannot influence the probe test.
+	for _, util := range []string{"base64", "head"} {
+		utilPath, err := exec.LookPath(util)
+		if err != nil {
+			t.Skipf("%s not found on PATH", util)
+		}
+		if err := os.Symlink(utilPath, filepath.Join(sysBin, util)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	probe := BuildCheckScript(probeTools)
+
+	expectedTools, err := profiles.ResolveTools([]string{"ops"})
+	if err != nil {
+		t.Fatalf("ResolveTools(ops) error: %v", err)
+	}
+	probe := BuildCheckScript(expectedTools)
 	cmd := exec.Command(shPath, "-s")
 	cmd.Stdin = strings.NewReader(probe)
 	cmd.Env = []string{
 		"HOME=" + filepath.Join(tmp, "home"),
-		"PATH=" + sysBin + ":/usr/bin:/bin",
+		"PATH=" + miseShims + ":" + sysBin,
 	}
 	rawOut, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("BuildCheckScript execution failed: %v\n%s", err, rawOut)
 	}
 
+	session := runningSession("6b1fef62a262bea85ec240e8", "lab-demo", "ubuntu-26-04")
 	fc := &fakeClient{
-		sessions:     []labctl.Session{runningSession("6b1fef62a262bea85ec240e8", "lab-demo", "ubuntu-26-04")},
+		sessions:     []labctl.Session{session},
 		sshRunStdout: string(rawOut),
 	}
 	app, stdout, stderr := newTestApp(t, fc, nil)
@@ -608,10 +638,11 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 	got := stdout.String()
 	for _, want := range []string{
 		"Playground: lab-demo (6b1fef62a2, ubuntu-26-04)",
-		"jq", "system",
-		"tmux", "mise",
-		"trivy", "missing",
-		"Summary: 2/3 tools installed (1 missing).",
+		"jq          core     installed  system",
+		"tmux        ops      installed  mise",
+		tmuxReal,
+		"trivy       ops      missing    -       -",
+		fmt.Sprintf("Summary: 2/%d tools installed (%d missing).", len(expectedTools), len(expectedTools)-2),
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("check output missing %q:\n%s", want, got)
@@ -619,6 +650,49 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 	}
 	if len(fc.sshRunCalls) != 1 || strings.Join(fc.sshRunCalls[0].remoteArgs, " ") != "sh -s" {
 		t.Errorf("sshRunCalls = %+v, want single [sh -s]", fc.sshRunCalls)
+	}
+
+	// Truncated, duplicate, unexpected, and malformed remote check outputs must fail closed.
+	badOutputs := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "truncated single row",
+			raw:  "META|mise|/home/u/.local/bin/mise\nTOOL|jq|core|installed|system|/usr/bin/jq\n",
+			want: "incomplete check output",
+		},
+		{
+			name: "duplicate row",
+			raw:  "TOOL|jq|core|installed|system|/usr/bin/jq\nTOOL|jq|core|installed|system|/usr/bin/jq\n",
+			want: "duplicate tool record",
+		},
+		{
+			name: "unexpected tool",
+			raw:  "TOOL|bogus|core|installed|system|/usr/bin/bogus\n",
+			want: "unexpected tool",
+		},
+		{
+			name: "malformed tool line",
+			raw:  "TOOL|jq|core|installed\n",
+			want: "malformed check tool line",
+		},
+		{
+			name: "invalid status",
+			raw:  "TOOL|jq|core|maybe|system|/usr/bin/jq\n",
+			want: "invalid check status",
+		},
+	}
+	for _, tc := range badOutputs {
+		fcBad := &fakeClient{sessions: []labctl.Session{session}, sshRunStdout: tc.raw}
+		appBad, _, stderrBad := newTestApp(t, fcBad, nil)
+		if code := appBad.Run(context.Background(), []string{"check", "--with", "ops"}); code == 0 {
+			t.Errorf("%s: unexpectedly exited 0", tc.name)
+		}
+		if !strings.Contains(stderrBad.String(), tc.want) {
+			t.Errorf("%s: stderr = %q, want %q", tc.name, stderrBad.String(), tc.want)
+		}
 	}
 }
 

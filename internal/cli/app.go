@@ -496,7 +496,7 @@ func (a *App) cmdCheck(ctx context.Context, args []string) error {
 		return err
 	}
 
-	return renderCheckReport(a.Stdout, session, outBuf.String())
+	return renderCheckReport(a.Stdout, session, tools, outBuf.String())
 }
 
 // BuildCheckScript emits a read-only POSIX sh probe that reports mise, config,
@@ -514,19 +514,55 @@ func BuildCheckScript(tools []profiles.ToolSpec) string {
 	b.WriteString("  printf '[labrig] ERROR: base64 is required on the target playground to run labrig check.\\n' >&2\n")
 	b.WriteString("  exit 1\n")
 	b.WriteString("fi\n")
-	b.WriteString("mise_data=\"${XDG_DATA_HOME:-$HOME/.local/share}/mise\"\n")
-	b.WriteString("export PATH=\"$HOME/.local/bin:$mise_data/shims:$HOME/.local/share/mise/shims:$PATH\"\n")
-	b.WriteString("mise_bin=\"$(command -v mise 2>/dev/null || true)\"\n")
+	b.WriteString("mise_data=\"${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}\"\n")
+	b.WriteString("mise_shims=\"${MISE_SHIMS_DIR:-$mise_data/shims}\"\n")
+	b.WriteString("default_shims=\"$HOME/.local/share/mise/shims\"\n")
+	b.WriteString("clean_path=\"\"\n")
+	b.WriteString("old_ifs=\"$IFS\"\n")
+	b.WriteString("IFS=':'\n")
+	b.WriteString("set -f\n")
+	b.WriteString("for _d in \"$HOME/.local/bin\" $PATH; do\n")
+	b.WriteString("  [ -z \"$_d\" ] && continue\n")
+	b.WriteString("  case \"$_d\" in\n")
+	b.WriteString("    \"$mise_shims\"|\"$default_shims\") continue ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("  if [ -z \"$clean_path\" ]; then\n")
+	b.WriteString("    clean_path=\"$_d\"\n")
+	b.WriteString("  else\n")
+	b.WriteString("    clean_path=\"$clean_path:$_d\"\n")
+	b.WriteString("  fi\n")
+	b.WriteString("done\n")
+	b.WriteString("set +f\n")
+	b.WriteString("IFS=\"$old_ifs\"\n")
+	b.WriteString("mise_bin=\"$(PATH=\"$clean_path\" command -v mise 2>/dev/null || true)\"\n")
+	b.WriteString("case \"$mise_bin\" in\n")
+	b.WriteString("  */*) [ -x \"$mise_bin\" ] || mise_bin=\"\" ;;\n")
+	b.WriteString("  *) mise_bin=\"\" ;;\n")
+	b.WriteString("esac\n")
 	b.WriteString("printf 'META|mise|%s\\n' \"${mise_bin:-missing}\"\n")
 	b.WriteString("cfg_home=\"${XDG_CONFIG_HOME:-$HOME/.config}\"\n")
-	b.WriteString("conf_file=\"$cfg_home/mise/conf.d/labrig.toml\"\n")
+	b.WriteString("mise_cfg=\"${MISE_CONFIG_DIR:-$cfg_home/mise}\"\n")
+	b.WriteString("conf_file=\"$mise_cfg/conf.d/labrig.toml\"\n")
 	b.WriteString("if [ -f \"$conf_file\" ]; then printf 'META|conf|present|%s\\n' \"$conf_file\"; else printf 'META|conf|missing|%s\\n' \"$conf_file\"; fi\n")
 	b.WriteString("alias_file=\"$cfg_home/labrig/kube_aliases.sh\"\n")
 	b.WriteString("if [ -f \"$alias_file\" ]; then printf 'META|aliases|present|%s\\n' \"$alias_file\"; else printf 'META|aliases|missing|%s\\n' \"$alias_file\"; fi\n")
 	fmt.Fprintf(&b, "_specs=\"$(printf '%%s' '%s' | base64 -d)\" || exit 1\n", specsB64)
 	b.WriteString("printf '%s\\n' \"$_specs\" | while IFS='|' read -r bin prof; do\n")
 	b.WriteString("  [ -z \"$bin\" ] && continue\n")
-	b.WriteString("  resolved=\"$(command -v \"$bin\" 2>/dev/null || true)\"\n")
+	b.WriteString("  resolved=\"$(PATH=\"$clean_path\" command -v \"$bin\" 2>/dev/null || true)\"\n")
+	b.WriteString("  case \"$resolved\" in\n")
+	b.WriteString("    */*) [ -x \"$resolved\" ] || resolved=\"\" ;;\n")
+	b.WriteString("    *) resolved=\"\" ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("  if [ -z \"$resolved\" ] && [ -n \"$mise_bin\" ]; then\n")
+	b.WriteString("    actual=\"$(\"$mise_bin\" which \"$bin\" 2>/dev/null | head -n 1 || true)\"\n")
+	b.WriteString("    case \"$actual\" in\n")
+	b.WriteString("      \"$mise_shims\"/*|\"$default_shims\"/*) actual=\"\" ;;\n")
+	b.WriteString("      */*) [ -x \"$actual\" ] || actual=\"\" ;;\n")
+	b.WriteString("      *) actual=\"\" ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("    resolved=\"$actual\"\n")
+	b.WriteString("  fi\n")
 	b.WriteString("  if [ -z \"$resolved\" ]; then\n")
 	b.WriteString("    printf 'TOOL|%s|%s|missing|-|-\\n' \"$bin\" \"$prof\"\n")
 	b.WriteString("  else\n")
@@ -540,53 +576,96 @@ func BuildCheckScript(tools []profiles.ToolSpec) string {
 	return b.String()
 }
 
-func renderCheckReport(w io.Writer, session labctl.Session, raw string) error {
+func renderCheckReport(w io.Writer, session labctl.Session, expected []profiles.ToolSpec, raw string) error {
 	type toolRow struct {
 		name, profile, status, source, path string
 	}
+	expectedByBin := make(map[string]profiles.ToolSpec, len(expected))
+	for _, spec := range expected {
+		expectedByBin[spec.Binary] = spec
+	}
+
 	var (
 		miseVal, confState, confPath, aliasState, aliasPath string
-		rows                                                []toolRow
 		installed                                           int
 	)
+	results := make(map[string]toolRow, len(expected))
 	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 3 {
-			continue
-		}
-		switch parts[0] {
-		case "META":
+		if strings.HasPrefix(line, "META|") {
+			parts := strings.SplitN(line, "|", 3)
+			if len(parts) < 3 {
+				return fmt.Errorf("malformed check metadata line: %q", line)
+			}
 			switch parts[1] {
 			case "mise":
 				miseVal = parts[2]
 			case "conf":
-				confState = parts[2]
-				if len(parts) >= 4 {
-					confPath = parts[3]
+				sub := strings.SplitN(parts[2], "|", 2)
+				confState = sub[0]
+				if len(sub) == 2 {
+					confPath = sub[1]
 				}
 			case "aliases":
-				aliasState = parts[2]
-				if len(parts) >= 4 {
-					aliasPath = parts[3]
+				sub := strings.SplitN(parts[2], "|", 2)
+				aliasState = sub[0]
+				if len(sub) == 2 {
+					aliasPath = sub[1]
 				}
 			}
-		case "TOOL":
-			if len(parts) < 6 {
-				continue
+			continue
+		}
+		if !strings.HasPrefix(line, "TOOL|") {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 6)
+		if len(parts) != 6 {
+			return fmt.Errorf("malformed check tool line: %q", line)
+		}
+		r := toolRow{
+			name:    parts[1],
+			profile: parts[2],
+			status:  parts[3],
+			source:  parts[4],
+			path:    parts[5],
+		}
+		spec, ok := expectedByBin[r.name]
+		if !ok {
+			return fmt.Errorf("unexpected tool in check output: %q", r.name)
+		}
+		if _, dup := results[r.name]; dup {
+			return fmt.Errorf("duplicate tool record in check output: %q", r.name)
+		}
+		if r.profile != spec.Profile {
+			return fmt.Errorf("mismatched profile for %s in check output: got %q, want %q", r.name, r.profile, spec.Profile)
+		}
+		switch r.status {
+		case "installed":
+			if (r.source != "system" && r.source != "mise") || r.path == "" || r.path == "-" {
+				return fmt.Errorf("invalid installed tool record for %s: %q", r.name, line)
 			}
-			r := toolRow{name: parts[1], profile: parts[2], status: parts[3], source: parts[4], path: parts[5]}
-			if r.status == "installed" {
-				installed++
+			installed++
+		case "missing":
+			if r.source != "-" || r.path != "-" {
+				return fmt.Errorf("invalid missing tool record for %s: %q", r.name, line)
 			}
-			rows = append(rows, r)
+		default:
+			return fmt.Errorf("invalid check status for %s: %q", r.name, r.status)
+		}
+		results[r.name] = r
+	}
+
+	var missingResults []string
+	for _, spec := range expected {
+		if _, ok := results[spec.Binary]; !ok {
+			missingResults = append(missingResults, spec.Binary)
 		}
 	}
-	if len(rows) == 0 {
-		return errors.New("remote check returned no tool status lines")
+	if len(missingResults) > 0 {
+		return fmt.Errorf("incomplete check output: missing results for %s", strings.Join(missingResults, ", "))
 	}
 
 	short := session.ID
@@ -607,16 +686,17 @@ func renderCheckReport(w io.Writer, session labctl.Session, raw string) error {
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "TOOL\tPROFILE\tSTATUS\tSOURCE\tPATH")
-	for _, r := range rows {
+	for _, spec := range expected {
+		r := results[spec.Binary]
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.name, r.profile, r.status, r.source, r.path)
 	}
 	_ = tw.Flush()
 
-	missing := len(rows) - installed
+	missing := len(expected) - installed
 	if missing == 0 {
-		fmt.Fprintf(w, "\nSummary: %d/%d tools installed.\n", installed, len(rows))
+		fmt.Fprintf(w, "\nSummary: %d/%d tools installed.\n", installed, len(expected))
 	} else {
-		fmt.Fprintf(w, "\nSummary: %d/%d tools installed (%d missing).\n", installed, len(rows), missing)
+		fmt.Fprintf(w, "\nSummary: %d/%d tools installed (%d missing).\n", installed, len(expected), missing)
 	}
 	return nil
 }

@@ -125,16 +125,18 @@ case $- in
   *i*)
     if command -v kubectl >/dev/null 2>&1; then
       if [ -n "${BASH_VERSION:-}" ]; then
-        if _labrig_kc="$(kubectl completion bash 2>/dev/null)" && [ -n "$_labrig_kc" ]; then
-          eval "$_labrig_kc"
-          if declare -F __start_kubectl >/dev/null 2>&1; then
-            complete -o default -F __start_kubectl k
+        if command -v complete >/dev/null 2>&1; then
+          if _labrig_kc="$(kubectl completion bash 2>/dev/null)" && [ -n "$_labrig_kc" ]; then
+            eval "$_labrig_kc" 2>/dev/null || true
+            if declare -F __start_kubectl >/dev/null 2>&1; then
+              complete -o default -F __start_kubectl k 2>/dev/null || true
+            fi
           fi
+          unset _labrig_kc
         fi
-        unset _labrig_kc
       elif [ -n "${ZSH_VERSION:-}" ] && typeset -f compdef >/dev/null 2>&1; then
         if _labrig_kc="$(kubectl completion zsh 2>/dev/null)" && [ -n "$_labrig_kc" ]; then
-          eval "$_labrig_kc"
+          eval "$_labrig_kc" 2>/dev/null || true
           compdef __start_kubectl k 2>/dev/null || true
         fi
         unset _labrig_kc
