@@ -610,6 +610,14 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		}
 	}
 
+	customShims := filepath.Join(tmp, "custom-shims")
+	if err := os.MkdirAll(customShims, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customShims, "dive"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	expectedTools, err := profiles.ResolveTools([]string{"ops"})
 	if err != nil {
 		t.Fatalf("ResolveTools(ops) error: %v", err)
@@ -617,9 +625,12 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 	probe := BuildCheckScript(expectedTools)
 	cmd := exec.Command(shPath, "-s")
 	cmd.Stdin = strings.NewReader(probe)
+	// Include trailing slashes on shim dirs and set MISE_SHIMS_DIR independently
+	// to prove all three shim roots are normalized and excluded.
 	cmd.Env = []string{
 		"HOME=" + filepath.Join(tmp, "home"),
-		"PATH=" + miseShims + ":" + sysBin,
+		"MISE_SHIMS_DIR=" + customShims + "/",
+		"PATH=" + miseShims + "/:" + customShims + "/:" + sysBin,
 	}
 	rawOut, err := cmd.CombinedOutput()
 	if err != nil {
@@ -641,6 +652,7 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		"jq          core     installed  system",
 		"tmux        ops      installed  mise",
 		tmuxReal,
+		"dive        ops      missing    -       -",
 		"trivy       ops      missing    -       -",
 		fmt.Sprintf("Summary: 2/%d tools installed (%d missing).", len(expectedTools), len(expectedTools)-2),
 	} {
@@ -676,6 +688,11 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		{
 			name: "malformed tool line",
 			raw:  "TOOL|jq|core|installed\n",
+			want: "malformed check tool line",
+		},
+		{
+			name: "extra trailing pipe field",
+			raw:  "TOOL|jq|core|installed|system|/usr/bin/jq|extra\n",
 			want: "malformed check tool line",
 		},
 		{

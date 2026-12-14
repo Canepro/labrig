@@ -514,22 +514,41 @@ func BuildCheckScript(tools []profiles.ToolSpec) string {
 	b.WriteString("  printf '[labrig] ERROR: base64 is required on the target playground to run labrig check.\\n' >&2\n")
 	b.WriteString("  exit 1\n")
 	b.WriteString("fi\n")
-	b.WriteString("mise_data=\"${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}\"\n")
-	b.WriteString("mise_shims=\"${MISE_SHIMS_DIR:-$mise_data/shims}\"\n")
-	b.WriteString("default_shims=\"$HOME/.local/share/mise/shims\"\n")
+	b.WriteString("trim_slash() {\n")
+	b.WriteString("  _p=\"$1\"\n")
+	b.WriteString("  while [ \"${#_p}\" -gt 1 ]; do\n")
+	b.WriteString("    case \"$_p\" in\n")
+	b.WriteString("      */) _p=\"${_p%/}\" ;;\n")
+	b.WriteString("      *) break ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("  done\n")
+	b.WriteString("  printf '%s' \"$_p\"\n")
+	b.WriteString("}\n")
+	b.WriteString("mise_data=\"$(trim_slash \"${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}\")\"\n")
+	b.WriteString("data_shims=\"$mise_data/shims\"\n")
+	b.WriteString("default_mise=\"$(trim_slash \"$HOME\")/.local/share/mise\"\n")
+	b.WriteString("default_shims=\"$default_mise/shims\"\n")
+	b.WriteString("custom_shims=\"\"\n")
+	b.WriteString("if [ -n \"${MISE_SHIMS_DIR:-}\" ]; then\n")
+	b.WriteString("  custom_shims=\"$(trim_slash \"$MISE_SHIMS_DIR\")\"\n")
+	b.WriteString("fi\n")
 	b.WriteString("clean_path=\"\"\n")
 	b.WriteString("old_ifs=\"$IFS\"\n")
 	b.WriteString("IFS=':'\n")
 	b.WriteString("set -f\n")
 	b.WriteString("for _d in \"$HOME/.local/bin\" $PATH; do\n")
 	b.WriteString("  [ -z \"$_d\" ] && continue\n")
-	b.WriteString("  case \"$_d\" in\n")
-	b.WriteString("    \"$mise_shims\"|\"$default_shims\") continue ;;\n")
+	b.WriteString("  _nd=\"$(trim_slash \"$_d\")\"\n")
+	b.WriteString("  case \"$_nd\" in\n")
+	b.WriteString("    \"$data_shims\"|\"$default_shims\") continue ;;\n")
 	b.WriteString("  esac\n")
+	b.WriteString("  if [ -n \"$custom_shims\" ] && [ \"$_nd\" = \"$custom_shims\" ]; then\n")
+	b.WriteString("    continue\n")
+	b.WriteString("  fi\n")
 	b.WriteString("  if [ -z \"$clean_path\" ]; then\n")
-	b.WriteString("    clean_path=\"$_d\"\n")
+	b.WriteString("    clean_path=\"$_nd\"\n")
 	b.WriteString("  else\n")
-	b.WriteString("    clean_path=\"$clean_path:$_d\"\n")
+	b.WriteString("    clean_path=\"$clean_path:$_nd\"\n")
 	b.WriteString("  fi\n")
 	b.WriteString("done\n")
 	b.WriteString("set +f\n")
@@ -557,8 +576,13 @@ func BuildCheckScript(tools []profiles.ToolSpec) string {
 	b.WriteString("  if [ -z \"$resolved\" ] && [ -n \"$mise_bin\" ]; then\n")
 	b.WriteString("    actual=\"$(\"$mise_bin\" which \"$bin\" 2>/dev/null | head -n 1 || true)\"\n")
 	b.WriteString("    case \"$actual\" in\n")
-	b.WriteString("      \"$mise_shims\"/*|\"$default_shims\"/*) actual=\"\" ;;\n")
-	b.WriteString("      */*) [ -x \"$actual\" ] || actual=\"\" ;;\n")
+	b.WriteString("      \"$data_shims\"/*|\"$default_shims\"/*) actual=\"\" ;;\n")
+	b.WriteString("      */*)\n")
+	b.WriteString("        if [ -n \"$custom_shims\" ]; then\n")
+	b.WriteString("          case \"$actual\" in \"$custom_shims\"/*) actual=\"\" ;; esac\n")
+	b.WriteString("        fi\n")
+	b.WriteString("        [ -n \"$actual\" ] && [ -x \"$actual\" ] || actual=\"\"\n")
+	b.WriteString("        ;;\n")
 	b.WriteString("      *) actual=\"\" ;;\n")
 	b.WriteString("    esac\n")
 	b.WriteString("    resolved=\"$actual\"\n")
@@ -567,7 +591,7 @@ func BuildCheckScript(tools []profiles.ToolSpec) string {
 	b.WriteString("    printf 'TOOL|%s|%s|missing|-|-\\n' \"$bin\" \"$prof\"\n")
 	b.WriteString("  else\n")
 	b.WriteString("    case \"$resolved\" in\n")
-	b.WriteString("      \"$mise_data\"/*|\"$HOME/.local/share/mise\"/*) src=mise ;;\n")
+	b.WriteString("      \"$mise_data\"/*|\"$default_mise\"/*) src=mise ;;\n")
 	b.WriteString("      *) src=system ;;\n")
 	b.WriteString("    esac\n")
 	b.WriteString("    printf 'TOOL|%s|%s|installed|%s|%s\\n' \"$bin\" \"$prof\" \"$src\" \"$resolved\"\n")
@@ -596,32 +620,35 @@ func renderCheckReport(w io.Writer, session labctl.Session, expected []profiles.
 			continue
 		}
 		if strings.HasPrefix(line, "META|") {
-			parts := strings.SplitN(line, "|", 3)
+			parts := strings.Split(line, "|")
 			if len(parts) < 3 {
 				return fmt.Errorf("malformed check metadata line: %q", line)
 			}
 			switch parts[1] {
 			case "mise":
+				if len(parts) != 3 {
+					return fmt.Errorf("malformed check metadata line: %q", line)
+				}
 				miseVal = parts[2]
 			case "conf":
-				sub := strings.SplitN(parts[2], "|", 2)
-				confState = sub[0]
-				if len(sub) == 2 {
-					confPath = sub[1]
+				if len(parts) != 4 {
+					return fmt.Errorf("malformed check metadata line: %q", line)
 				}
+				confState = parts[2]
+				confPath = parts[3]
 			case "aliases":
-				sub := strings.SplitN(parts[2], "|", 2)
-				aliasState = sub[0]
-				if len(sub) == 2 {
-					aliasPath = sub[1]
+				if len(parts) != 4 {
+					return fmt.Errorf("malformed check metadata line: %q", line)
 				}
+				aliasState = parts[2]
+				aliasPath = parts[3]
 			}
 			continue
 		}
 		if !strings.HasPrefix(line, "TOOL|") {
 			continue
 		}
-		parts := strings.SplitN(line, "|", 6)
+		parts := strings.Split(line, "|")
 		if len(parts) != 6 {
 			return fmt.Errorf("malformed check tool line: %q", line)
 		}
