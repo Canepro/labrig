@@ -654,4 +654,33 @@ func TestTrailingMissingFlagValueFailsClosedAndTerminatorPreservesPositionals(t 
 	if !strings.Contains(stdoutInit.String(), "alias lup=") {
 		t.Errorf("init bash -- output missing aliases:\n%s", stdoutInit.String())
 	}
+
+	// Malformed flag syntax (e.g. ---help, --=x) before `--` must fail closed with zero destroys,
+	// while explicit `-- ---help` preserves literal target resolution.
+	weirdSessions := []labctl.Session{runningSession("aaa", "lab----help", "ubuntu-26-04")}
+	for _, bad := range [][]string{{"down", "---help"}, {"down", "--=x"}, {"down", "---"}} {
+		fcBad := &fakeClient{sessions: weirdSessions}
+		appBad, _, stderrBad := newTestApp(t, fcBad, nil)
+		if code := appBad.Run(context.Background(), bad); code == 0 {
+			t.Errorf("%v unexpectedly exited 0", bad)
+		}
+		if len(fcBad.destroyedIDs) != 0 {
+			t.Errorf("%v destroyed %v, want zero destroys", bad, fcBad.destroyedIDs)
+		}
+		if !strings.Contains(stderrBad.String(), "bad flag syntax") {
+			t.Errorf("%v stderr = %q, want bad flag syntax", bad, stderrBad.String())
+		}
+	}
+
+	fcLit := &fakeClient{
+		sessions:        weirdSessions,
+		listAfterDelete: []labctl.Session{},
+	}
+	appLit, _, stderrLit := newTestApp(t, fcLit, nil)
+	if code := appLit.Run(context.Background(), []string{"down", "--", "---help"}); code != 0 {
+		t.Fatalf("down -- ---help failed: %s", stderrLit.String())
+	}
+	if len(fcLit.destroyedIDs) != 1 || fcLit.destroyedIDs[0] != "aaa" {
+		t.Fatalf("down -- ---help destroyed %v, want [aaa]", fcLit.destroyedIDs)
+	}
 }

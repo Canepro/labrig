@@ -919,18 +919,19 @@ func reorderFlagsForSet(fs *flag.FlagSet, args []string) ([]string, error) {
 				name = name[:eq]
 				hasEq = true
 			}
-			if dashCount <= 2 && name != "" {
-				if !hasEq && valueFlags[name] {
-					if i+1 >= len(args) {
-						return nil, fmt.Errorf("flag needs an argument: %s", arg)
-					}
-					flags = append(flags, arg, args[i+1])
-					i++
-					continue
+			if dashCount > 2 || name == "" {
+				return nil, fmt.Errorf("bad flag syntax: %s", arg)
+			}
+			if !hasEq && valueFlags[name] {
+				if i+1 >= len(args) {
+					return nil, fmt.Errorf("flag needs an argument: %s", arg)
 				}
-				flags = append(flags, arg)
+				flags = append(flags, arg, args[i+1])
+				i++
 				continue
 			}
+			flags = append(flags, arg)
+			continue
 		}
 		positionals = append(positionals, arg)
 	}
