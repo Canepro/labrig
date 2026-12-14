@@ -313,6 +313,64 @@ func TestSetupApplyWritesConfDWithoutTouchingGlobalConfig(t *testing.T) {
 	if !strings.Contains(string(gotLabrig), `"kubectl" = "latest"`) {
 		t.Errorf("labrig.toml missing kubectl:\n%s", gotLabrig)
 	}
+
+	// Second setup --apply with a different profile must preserve earlier managed tools.
+	if code := app.Run(context.Background(), []string{"setup", "--with", "iac", "--apply"}); code != 0 {
+		t.Fatalf("second setup --apply exit=%d stderr=%s", code, stderr.String())
+	}
+	gotMerged, err := os.ReadFile(labrigConf)
+	if err != nil {
+		t.Fatalf("read merged labrig.toml: %v", err)
+	}
+	if !strings.Contains(string(gotMerged), `"kubectl" = "latest"`) || !strings.Contains(string(gotMerged), `"terraform" = "latest"`) {
+		t.Errorf("incremental setup --apply dropped earlier tools:\n%s", gotMerged)
+	}
+
+	// XDG_CONFIG_HOME must control where setup writes labrig.toml.
+	customXDG := filepath.Join(tmpHome, "xdg config")
+	appXDG, _, stderrXDG := newTestApp(t, fc, map[string]string{"XDG_CONFIG_HOME": customXDG})
+	appXDG.HomeDir = func() (string, error) { return tmpHome, nil }
+	if code := appXDG.Run(context.Background(), []string{"setup", "--with", "k8s", "--apply"}); code != 0 {
+		t.Fatalf("setup with XDG_CONFIG_HOME failed: %s", stderrXDG.String())
+	}
+	xdgConf := filepath.Join(customXDG, "mise", "conf.d", "labrig.toml")
+	if _, err := os.Stat(xdgConf); err != nil {
+		t.Fatalf("expected labrig.toml under XDG_CONFIG_HOME (%s): %v", xdgConf, err)
+	}
+}
+
+func TestDownIgnoresTerminatedTwinsWithReusedTitle(t *testing.T) {
+	// A terminated twin with the same title must not cause ambiguity or get destroyed again.
+	fc := &fakeClient{
+		sessions: []labctl.Session{
+			sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
+			runningSession("new222", "lab-cluster", "k3s"),
+		},
+		listAfterDelete: []labctl.Session{
+			sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
+		},
+	}
+	app, _, stderr := newTestApp(t, fc, nil)
+	if code := app.Run(context.Background(), []string{"down", "cluster"}); code != 0 {
+		t.Fatalf("down cluster with destroyed twin failed: %s", stderr.String())
+	}
+	if len(fc.destroyedIDs) != 1 || fc.destroyedIDs[0] != "new222" {
+		t.Fatalf("destroyedIDs = %v, want [new222]", fc.destroyedIDs)
+	}
+
+	// Only a dead session remaining must NOT be destroyed again.
+	fcDead := &fakeClient{
+		sessions: []labctl.Session{
+			sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
+		},
+	}
+	appDead, _, _ := newTestApp(t, fcDead, nil)
+	if code := appDead.Run(context.Background(), []string{"down", "cluster"}); code == 0 {
+		t.Fatal("down succeeded on already-DESTROYED session")
+	}
+	if len(fcDead.destroyedIDs) != 0 {
+		t.Fatalf("Destroy called on already-DESTROYED session: %v", fcDead.destroyedIDs)
+	}
 }
 
 func TestProtectPrefixFlagCombinesWithEnv(t *testing.T) {
@@ -527,7 +585,7 @@ func TestBuildEquipScriptFailsClosedOnMissingOrFailingBase64(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTools: %v", err)
 	}
-	payload := BuildEquipScript(tools, false)
+	payload := BuildEquipScript(tools, false, false)
 
 	// Case 1: bash present, base64 missing from PATH -> must exit non-zero.
 	binNoBase64 := t.TempDir()

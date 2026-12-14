@@ -46,3 +46,18 @@ jobs:
           GOOS=darwin  GOARCH=amd64 go build -o /dev/null ./cmd/labrig
           GOOS=darwin  GOARCH=arm64 go build -o /dev/null ./cmd/labrig
           GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/labrig
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Go vet (Windows)
+        run: go vet ./...
+
+      - name: Go tests (Windows)
+        run: go test -count=1 ./...

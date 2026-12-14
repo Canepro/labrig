@@ -145,29 +145,55 @@ type SetupPlan struct {
 	RecommendedPaths []string
 }
 
-// BuildPlan prepares a deterministic no-admin setup plan for Windows.
-func BuildPlan(homeDir string, hasMise, hasScoop bool, extraProfiles []string) (SetupPlan, error) {
-	tools, err := profiles.ResolveTools(extraProfiles)
+// PlanOptions configures workstation environment paths for BuildPlan.
+type PlanOptions struct {
+	HomeDir       string
+	XDGConfigHome string
+	LocalAppData  string
+	MiseDataDir   string
+	HasMise       bool
+	HasScoop      bool
+	ExtraProfiles []string
+}
+
+// BuildPlan prepares a deterministic no-admin setup plan for Windows (or POSIX
+// hosts via the shared mise config path).
+func BuildPlan(opts PlanOptions) (SetupPlan, error) {
+	tools, err := profiles.ResolveTools(opts.ExtraProfiles)
 	if err != nil {
 		return SetupPlan{}, err
 	}
-	toolsRoot := filepath.Join(homeDir, "Tools")
-	miseConf := filepath.Join(homeDir, ".config", "mise", "conf.d", "labrig.toml")
+	toolsRoot := filepath.Join(opts.HomeDir, "Tools")
+	configBase := strings.TrimSpace(opts.XDGConfigHome)
+	if configBase == "" {
+		configBase = filepath.Join(opts.HomeDir, ".config")
+	}
+	miseConf := filepath.Join(configBase, "mise", "conf.d", "labrig.toml")
 	found := DiscoverPortableTools(toolsRoot)
+
+	// mise stores Windows shims under %MISE_DATA_DIR%\shims or %LOCALAPPDATA%\mise\shims.
+	var shimsDir string
+	if md := strings.TrimSpace(opts.MiseDataDir); md != "" {
+		shimsDir = filepath.Join(md, "shims")
+	} else if lad := strings.TrimSpace(opts.LocalAppData); lad != "" {
+		shimsDir = filepath.Join(lad, "mise", "shims")
+	} else {
+		shimsDir = filepath.Join(opts.HomeDir, "AppData", "Local", "mise", "shims")
+	}
 
 	var dirs []string
 	dirs = append(dirs, toolsRoot)
-	dirs = append(dirs, filepath.Join(homeDir, ".local", "share", "mise", "shims"))
+	dirs = append(dirs, shimsDir)
 	for _, f := range found {
 		dirs = append(dirs, f.PathDirs...)
 	}
 
 	return SetupPlan{
-		HomeDir:          homeDir,
+		HomeDir:          opts.HomeDir,
 		ToolsRoot:        toolsRoot,
 		MiseConfigPath:   miseConf,
-		HasMise:          hasMise,
-		HasScoop:         hasScoop,
+		HasMise:          opts.HasMise,
+		HasScoop:         opts.HasScoop,
 		Tools:            tools,
 		PortableFound:    found,
 		RecommendedPaths: dirs,
@@ -185,7 +211,7 @@ func FormatPlan(plan SetupPlan) string {
 
 	if !plan.HasMise {
 		b.WriteString("1. Install mise in user space (no admin):\n")
-		b.WriteString("   irm https://mise.jdx.dev/install.ps1 | iex\n")
+		b.WriteString("   irm https://mise.run/powershell | iex\n")
 		b.WriteString("   # or: winget install jdx.mise --scope user\n\n")
 	}
 	fmt.Fprintf(&b, "2. Shared CLI tools (%d tools in %s):\n   ", len(plan.Tools), plan.MiseConfigPath)

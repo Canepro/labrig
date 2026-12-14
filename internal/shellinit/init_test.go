@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Canepro/labrig"
+	"github.com/Canepro/labrig/internal/profiles"
 )
 
 func TestRenderBashZshAndPwsh(t *testing.T) {
@@ -316,5 +317,38 @@ fi
 	}
 	if string(afterBroken) != brokenContent {
 		t.Fatalf("unbalanced marker run modified user bashrc:\ngot:  %q\nwant: %q", string(afterBroken), brokenContent)
+	}
+}
+
+func TestBootstrapCatalogMatchesGoProfiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bootstrap.sh catalog test runs on POSIX hosts")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found on PATH")
+	}
+
+	tmp := t.TempDir()
+	bootFile := filepath.Join(tmp, "bootstrap.sh")
+	// Strip final `main "$@"` so sourcing bootstrap.sh exposes default_tool_specs cleanly.
+	src := strings.Replace(labrig.BootstrapScript, "\nmain \"$@\"", "\n", 1)
+	if err := os.WriteFile(bootFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bashPath, "-c", `source "`+bootFile+`" && LABRIG_WITH=full default_tool_specs`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("default_tool_specs failed: %v\n%s", err, out)
+	}
+
+	fullTools, err := profiles.ResolveTools([]string{"full"})
+	if err != nil {
+		t.Fatalf("ResolveTools(full): %v", err)
+	}
+	want := profiles.FormatToolSpecs(fullTools)
+	if string(out) != want {
+		t.Fatalf("bootstrap.sh catalog drifted from profiles.go:\ngot:\n%s\nwant:\n%s", string(out), want)
 	}
 }

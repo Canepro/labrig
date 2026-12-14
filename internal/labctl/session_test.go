@@ -130,7 +130,7 @@ func TestCapacityAndProtectedGuards(t *testing.T) {
 		mk("ccc333", "old-stopped", "STOPPED"),
 	}
 
-	// Only 2 active sessions (STOPPED does not occupy a slot).
+	// Only 2 non-terminal sessions (STOPPED does not occupy a slot).
 	if err := CheckCapacity(sessions, 3); err != nil {
 		t.Errorf("CheckCapacity(2 active, max 3) unexpected error: %v", err)
 	}
@@ -139,6 +139,16 @@ func TestCapacityAndProtectedGuards(t *testing.T) {
 	}
 	if err := CheckCapacity(sessions, 0); err != nil {
 		t.Errorf("CheckCapacity(max 0) unexpected error: %v", err)
+	}
+
+	// Non-terminal states such as STOPPING and PAUSED must also count toward the cap.
+	transitional := []Session{
+		mk("t1", "lab-run", "RUNNING"),
+		mk("t2", "lab-stop", "STOPPING"),
+		mk("t3", "lab-pause", "PAUSED"),
+	}
+	if err := CheckCapacity(transitional, 2); err == nil || !strings.Contains(err.Error(), "3/2") {
+		t.Errorf("CheckCapacity(RUNNING+STOPPING+PAUSED, max 2) = %v, want 3/2 slot limit error", err)
 	}
 
 	if ok, match := sessions[0].IsProtected([]string{"CI-", "repro-"}); !ok || match != "CI-" {

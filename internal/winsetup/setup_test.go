@@ -75,11 +75,62 @@ func TestDiscoverPortableTools(t *testing.T) {
 }
 
 func TestFormatPlanUsesCatalogScoopPkgsAndPwshOutString(t *testing.T) {
-	plan, err := BuildPlan(t.TempDir(), true, true, nil)
+	home := t.TempDir()
+	localAppData := filepath.Join(home, "AppData", "Local")
+	xdgConfig := filepath.Join(home, "custom-xdg")
+
+	plan, err := BuildPlan(PlanOptions{
+		HomeDir:       home,
+		XDGConfigHome: xdgConfig,
+		LocalAppData:  localAppData,
+		HasMise:       false,
+		HasScoop:      true,
+	})
 	if err != nil {
 		t.Fatalf("BuildPlan error: %v", err)
 	}
+	wantShims := filepath.Join(localAppData, "mise", "shims")
+	foundShims := false
+	for _, p := range plan.RecommendedPaths {
+		if p == wantShims {
+			foundShims = true
+		}
+	}
+	if !foundShims {
+		t.Errorf("RecommendedPaths = %v, want Windows LOCALAPPDATA shims %q", plan.RecommendedPaths, wantShims)
+	}
+	wantConf := filepath.Join(xdgConfig, "mise", "conf.d", "labrig.toml")
+	if plan.MiseConfigPath != wantConf {
+		t.Errorf("MiseConfigPath = %q, want %q", plan.MiseConfigPath, wantConf)
+	}
+
+	// MISE_DATA_DIR takes precedence over LOCALAPPDATA.
+	customMiseData := filepath.Join(home, "mise-data")
+	plan2, err := BuildPlan(PlanOptions{
+		HomeDir:      home,
+		LocalAppData: localAppData,
+		MiseDataDir:  customMiseData,
+		HasMise:      true,
+		HasScoop:     true,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan(MISE_DATA_DIR) error: %v", err)
+	}
+	wantCustomShims := filepath.Join(customMiseData, "shims")
+	foundCustom := false
+	for _, p := range plan2.RecommendedPaths {
+		if p == wantCustomShims {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Errorf("RecommendedPaths with MISE_DATA_DIR = %v, want %q", plan2.RecommendedPaths, wantCustomShims)
+	}
+
 	rendered := FormatPlan(plan)
+	if !strings.Contains(rendered, "irm https://mise.run/powershell | iex") {
+		t.Errorf("FormatPlan missing documented mise PowerShell installer:\n%s", rendered)
+	}
 	if !strings.Contains(rendered, "scoop bucket add extras") {
 		t.Errorf("FormatPlan missing scoop extras bucket:\n%s", rendered)
 	}

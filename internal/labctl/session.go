@@ -176,7 +176,7 @@ func (s Session) IsProtected(prefixes []string) (bool, string) {
 	return false, ""
 }
 
-// ActiveSessions filters sessions to those occupying active slots.
+// ActiveSessions filters sessions to those in known active states.
 func ActiveSessions(sessions []Session) []Session {
 	var active []Session
 	for _, s := range sessions {
@@ -187,21 +187,34 @@ func ActiveSessions(sessions []Session) []Session {
 	return active
 }
 
+// NonTerminalSessions filters sessions to those that have not reached a known
+// terminal state (used fail-closed for slot capacity and destroy target lookup).
+func NonTerminalSessions(sessions []Session) []Session {
+	var live []Session
+	for _, s := range sessions {
+		if !s.IsTerminal() {
+			live = append(live, s)
+		}
+	}
+	return live
+}
+
 // CheckCapacity verifies that launching another playground will not exceed maxSlots.
-// A maxSlots value <= 0 disables the limit check.
+// It counts every non-terminal session fail-closed so transitional or new states
+// (e.g. STOPPING, PAUSED) cannot bypass the cap. A maxSlots value <= 0 disables the check.
 func CheckCapacity(sessions []Session, maxSlots int) error {
 	if maxSlots <= 0 {
 		return nil
 	}
-	active := ActiveSessions(sessions)
-	if len(active) < maxSlots {
+	occupied := NonTerminalSessions(sessions)
+	if len(occupied) < maxSlots {
 		return nil
 	}
-	names := make([]string, 0, len(active))
-	for _, s := range active {
+	names := make([]string, 0, len(occupied))
+	for _, s := range occupied {
 		names = append(names, s.DisplayName())
 	}
-	return fmt.Errorf("playground slot limit reached (%d/%d active: %s); destroy a session or wait for a slot", len(active), maxSlots, strings.Join(names, ", "))
+	return fmt.Errorf("playground slot limit reached (%d/%d active: %s); destroy a session or wait for a slot", len(occupied), maxSlots, strings.Join(names, ", "))
 }
 
 // ResolveSession selects one session matching query by exact ID, exact Title,

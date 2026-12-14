@@ -48,7 +48,7 @@ func acquireSlotLock(ctx context.Context, lockPath string, timeout time.Duration
 
 		if time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, fmt.Errorf("timed out waiting for local labrig launch lock (%s)", lockPath)
+			return nil, fmt.Errorf("another labrig launch is in progress; timed out waiting for local lock (%s)", lockPath)
 		}
 
 		timer := time.NewTimer(defaultLockPoll)

@@ -321,6 +321,10 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 
 	if !*noEquipFlag {
 		if err := a.equipRemote(ctx, id, *machineFlag, *userFlag, tools, *forceFlag); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+				return fmt.Errorf("playground %s (%s) is running, but equip does not support this distro by default (set LABRIG_ALLOW_UNSUPPORTED=1 to override).\nConnect with: labrig ssh %s  or destroy with: labrig down %s", id, title, id, id)
+			}
 			return fmt.Errorf("playground %s (%s) is running, but equip failed: %w\nRetry with: labrig equip %s  or destroy with: labrig down %s", id, title, err, id, id)
 		}
 	}
@@ -432,7 +436,7 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 }
 
 func (a *App) equipRemote(ctx context.Context, id, machine, user string, tools []profiles.ToolSpec, force bool) error {
-	payload := BuildEquipScript(tools, force)
+	payload := BuildEquipScript(tools, force, a.Getenv("LABRIG_ALLOW_UNSUPPORTED") == "1")
 	return a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, a.Stderr, "sh", "-s")
 }
 
@@ -440,7 +444,7 @@ func (a *App) equipRemote(ctx context.Context, id, machine, user string, tools [
 // POSIX sh preamble so Alpine/NixOS diagnostics run even when bash is absent,
 // and passes all data as pure base64 on stdin so zero user data crosses the
 // remote SSH argv boundary.
-func BuildEquipScript(tools []profiles.ToolSpec, force bool) string {
+func BuildEquipScript(tools []profiles.ToolSpec, force bool, allowUnsupported bool) string {
 	specsB64 := base64.StdEncoding.EncodeToString([]byte(profiles.FormatToolSpecs(tools)))
 	aliasesB64 := base64.StdEncoding.EncodeToString([]byte(labrig.BashAliases))
 	bootstrapB64 := base64.StdEncoding.EncodeToString([]byte(labrig.BootstrapScript))
@@ -448,8 +452,13 @@ func BuildEquipScript(tools []profiles.ToolSpec, force bool) string {
 	if force {
 		forceVal = "1"
 	}
+	allowVal := "0"
+	if allowUnsupported {
+		allowVal = "1"
+	}
 	var b strings.Builder
 	b.WriteString("set -eu\n")
+	fmt.Fprintf(&b, "export LABRIG_ALLOW_UNSUPPORTED='%s'\n", allowVal)
 	b.WriteString("if [ \"${LABRIG_ALLOW_UNSUPPORTED:-0}\" != \"1\" ]; then\n")
 	b.WriteString("  if [ -f /etc/alpine-release ]; then\n")
 	b.WriteString("    printf '[labrig] Unsupported distro detected: Alpine Linux (musl libc).\\n' >&2\n")
@@ -583,7 +592,7 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 		return enc.Encode(out)
 	}
 
-	activeCount := len(labctl.ActiveSessions(sessions))
+	activeCount := len(labctl.NonTerminalSessions(sessions))
 	if len(sessions) == 0 {
 		if maxSlots > 0 {
 			fmt.Fprintf(a.Stdout, "No active playgrounds (0/%d slots used).\n", maxSlots)
@@ -641,12 +650,13 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		return errors.New("specify the session name or ID to destroy (run 'labrig ls' to list active sessions)")
 	}
 
-	sessions, err := a.Client.List(ctx, true)
+	sessions, err := a.Client.List(ctx, false)
 	if err != nil {
 		return err
 	}
+	liveSessions := labctl.NonTerminalSessions(sessions)
 	protected := a.resolveProtectedPrefixes(protectFlag.values)
-	session, err := labctl.ResolveSession(sessions, fs.Arg(0), protected, false)
+	session, err := labctl.ResolveSession(liveSessions, fs.Arg(0), protected, false)
 	if err != nil {
 		return err
 	}
@@ -798,7 +808,15 @@ func (a *App) cmdSetup(args []string) error {
 	}
 	_, miseErr := a.LookPath("mise")
 	_, scoopErr := a.LookPath("scoop")
-	plan, err := winsetup.BuildPlan(home, miseErr == nil, scoopErr == nil, profiles.ParseProfileCSV(*withFlag))
+	plan, err := winsetup.BuildPlan(winsetup.PlanOptions{
+		HomeDir:       home,
+		XDGConfigHome: a.Getenv("XDG_CONFIG_HOME"),
+		LocalAppData:  a.Getenv("LOCALAPPDATA"),
+		MiseDataDir:   a.Getenv("MISE_DATA_DIR"),
+		HasMise:       miseErr == nil,
+		HasScoop:      scoopErr == nil,
+		ExtraProfiles: profiles.ParseProfileCSV(*withFlag),
+	})
 	if err != nil {
 		return err
 	}
@@ -822,10 +840,18 @@ func (a *App) cmdSetup(args []string) error {
 		return nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(plan.MiseConfigPath), 0o755); err != nil {
+	confDir := filepath.Dir(plan.MiseConfigPath)
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
 		return fmt.Errorf("create mise conf.d directory: %w", err)
 	}
-	if err := os.WriteFile(plan.MiseConfigPath, []byte(profiles.RenderMiseTOML(plan.Tools)), 0o644); err != nil {
+	var existingBytes []byte
+	if b, readErr := os.ReadFile(plan.MiseConfigPath); readErr == nil {
+		existingBytes = b
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read existing %s: %w", plan.MiseConfigPath, readErr)
+	}
+	mergedTOML := profiles.MergeMiseTOML(string(existingBytes), plan.Tools)
+	if err := writeFileAtomic(plan.MiseConfigPath, []byte(mergedTOML), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", plan.MiseConfigPath, err)
 	}
 	fmt.Fprintf(a.Stdout, "\nWrote %s\n", plan.MiseConfigPath)
@@ -868,6 +894,37 @@ func (a *App) printRootHelp() {
 	b.WriteString("  LABRIG_DEFAULT_WITH        Default extra profiles (e.g. k8s,dev)\n")
 	b.WriteString("  LABRIG_DEFAULT_PLAYGROUND  Default playground slug for 'labrig up' (default: ubuntu-26-04)\n")
 	_, _ = a.Stdout.Write(b.Bytes())
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".labrig-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func buildSessionTitle(nameFlag, slug string, now time.Time) (string, error) {
