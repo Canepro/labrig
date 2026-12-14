@@ -321,8 +321,7 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 
 	if !*noEquipFlag {
 		if err := a.equipRemote(ctx, id, *machineFlag, *userFlag, tools, *forceFlag); err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+			if errors.Is(err, errUnsupportedDistro) {
 				return fmt.Errorf("playground %s (%s) is running, but equip does not support this distro by default (set LABRIG_ALLOW_UNSUPPORTED=1 to override).\nConnect with: labrig ssh %s  or destroy with: labrig down %s", id, title, id, id)
 			}
 			return fmt.Errorf("playground %s (%s) is running, but equip failed: %w\nRetry with: labrig equip %s  or destroy with: labrig down %s", id, title, err, id, id)
@@ -435,9 +434,19 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 	return a.equipRemote(ctx, session.ID, *machineFlag, *userFlag, tools, *forceFlag)
 }
 
+var errUnsupportedDistro = errors.New("unsupported playground distro")
+
 func (a *App) equipRemote(ctx context.Context, id, machine, user string, tools []profiles.ToolSpec, force bool) error {
 	payload := BuildEquipScript(tools, force, a.Getenv("LABRIG_ALLOW_UNSUPPORTED") == "1")
-	return a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, a.Stderr, "sh", "-s")
+	var stderrCopy bytes.Buffer
+	err := a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, io.MultiWriter(a.Stderr, &stderrCopy), "sh", "-s")
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 && strings.Contains(stderrCopy.String(), "[labrig] Unsupported distro detected:") {
+			return fmt.Errorf("%w: %v", errUnsupportedDistro, err)
+		}
+	}
+	return err
 }
 
 // BuildEquipScript wraps the canonical embedded bootstrap.sh inside a minimal
@@ -650,13 +659,12 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		return errors.New("specify the session name or ID to destroy (run 'labrig ls' to list active sessions)")
 	}
 
-	sessions, err := a.Client.List(ctx, false)
+	sessions, err := a.Client.List(ctx, true)
 	if err != nil {
 		return err
 	}
-	liveSessions := labctl.NonTerminalSessions(sessions)
 	protected := a.resolveProtectedPrefixes(protectFlag.values)
-	session, err := labctl.ResolveSession(liveSessions, fs.Arg(0), protected, false)
+	session, err := labctl.ResolveLiveSession(sessions, fs.Arg(0), protected)
 	if err != nil {
 		return err
 	}
@@ -851,7 +859,7 @@ func (a *App) cmdSetup(args []string) error {
 		return fmt.Errorf("read existing %s: %w", plan.MiseConfigPath, readErr)
 	}
 	mergedTOML := profiles.MergeMiseTOML(string(existingBytes), plan.Tools)
-	if err := writeFileAtomic(plan.MiseConfigPath, []byte(mergedTOML), 0o644); err != nil {
+	if err := writeFileAtomic(plan.MiseConfigPath, []byte(mergedTOML)); err != nil {
 		return fmt.Errorf("write %s: %w", plan.MiseConfigPath, err)
 	}
 	fmt.Fprintf(a.Stdout, "\nWrote %s\n", plan.MiseConfigPath)
@@ -896,7 +904,17 @@ func (a *App) printRootHelp() {
 	_, _ = a.Stdout.Write(b.Bytes())
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+// writeFileAtomic writes via temp file + rename, preserving the existing file's
+// permission mode when replacing an existing file and keeping os.CreateTemp's
+// restrictive 0600 permissions for newly created files.
+func writeFileAtomic(path string, data []byte) error {
+	var existingPerm os.FileMode
+	hasExisting := false
+	if info, err := os.Stat(path); err == nil {
+		existingPerm = info.Mode().Perm()
+		hasExisting = true
+	}
+
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".labrig-tmp-*")
 	if err != nil {
@@ -913,9 +931,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
+	if hasExisting {
+		if err := tmp.Chmod(existingPerm); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err

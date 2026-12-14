@@ -217,6 +217,74 @@ func CheckCapacity(sessions []Session, maxSlots int) error {
 	return fmt.Errorf("playground slot limit reached (%d/%d active: %s); destroy a session or wait for a slot", len(occupied), maxSlots, strings.Join(names, ", "))
 }
 
+// ResolveLiveSession resolves a target for destructive operations against the
+// full session list: it prefers exact matches (ID, title, or "lab-"+title)
+// among non-terminal sessions, rejects exact matches that are already terminal
+// before falling back to prefix matching (so a destroyed "lab-cluster" cannot
+// redirect `down cluster` to a live "lab-cluster-prod"), and only then allows a
+// unique prefix match among non-terminal sessions.
+func ResolveLiveSession(allSessions []Session, query string, protectedPrefixes []string) (Session, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return Session{}, fmt.Errorf("session name or ID is required")
+	}
+
+	live := NonTerminalSessions(allSessions)
+	if s, matched, err := resolveExactSession(live, q); matched || err != nil {
+		return s, err
+	}
+
+	var terminal []Session
+	for _, s := range allSessions {
+		if s.IsTerminal() {
+			terminal = append(terminal, s)
+		}
+	}
+	if s, matched, err := resolveExactSession(terminal, q); err != nil {
+		return Session{}, fmt.Errorf("session %q matches only terminated sessions; specify an active session name or ID", q)
+	} else if matched {
+		return Session{}, fmt.Errorf("session %q (%s) is already %s; pass the name or ID of an active session", s.DisplayName(), s.ID, s.State())
+	}
+
+	return ResolveSession(live, q, protectedPrefixes, false)
+}
+
+func resolveExactSession(sessions []Session, q string) (Session, bool, error) {
+	ql := strings.ToLower(q)
+	labPrefixed := "lab-" + ql
+
+	for _, s := range sessions {
+		if strings.EqualFold(s.ID, q) {
+			return s, true, nil
+		}
+	}
+	var exactTitle []Session
+	for _, s := range sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Title), q) {
+			exactTitle = append(exactTitle, s)
+		}
+	}
+	if len(exactTitle) == 1 {
+		return exactTitle[0], true, nil
+	}
+	if len(exactTitle) > 1 {
+		return Session{}, true, fmt.Errorf("ambiguous title %q matches %d sessions; use the playground ID", q, len(exactTitle))
+	}
+	var exactPrefixed []Session
+	for _, s := range sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Title), labPrefixed) {
+			exactPrefixed = append(exactPrefixed, s)
+		}
+	}
+	if len(exactPrefixed) == 1 {
+		return exactPrefixed[0], true, nil
+	}
+	if len(exactPrefixed) > 1 {
+		return Session{}, true, fmt.Errorf("ambiguous name %q matches %d sessions; use the playground ID", q, len(exactPrefixed))
+	}
+	return Session{}, false, nil
+}
+
 // ResolveSession selects one session matching query by exact ID, exact Title,
 // exact "lab-"+query title, unique ID prefix, or unique Title prefix.
 // When query is empty and allowImplicitSingle is true, a single active unprotected

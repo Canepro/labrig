@@ -28,6 +28,8 @@ type fakeClient struct {
 	startDelay         time.Duration
 	startedOpts        []labctl.StartOptions
 	sshRunCalls        []sshRunCall
+	sshRunErr          error
+	sshRunStderr       string
 	sshInteractive     []string
 	destroyedIDs       []string
 	destroyCount       int
@@ -75,7 +77,7 @@ func (f *fakeClient) Start(_ context.Context, opts labctl.StartOptions) (string,
 	return id, nil
 }
 
-func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.Reader, _, _ io.Writer, remoteArgs ...string) error {
+func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.Reader, _, stderr io.Writer, remoteArgs ...string) error {
 	var body string
 	if stdin != nil {
 		b, _ := io.ReadAll(stdin)
@@ -87,7 +89,10 @@ func (f *fakeClient) SSHRun(_ context.Context, id, machine, _ string, stdin io.R
 		remoteArgs: remoteArgs,
 		stdin:      body,
 	})
-	return nil
+	if f.sshRunStderr != "" && stderr != nil {
+		_, _ = io.WriteString(stderr, f.sshRunStderr)
+	}
+	return f.sshRunErr
 }
 
 func (f *fakeClient) SSHInteractive(_ context.Context, id, _, _ string) error {
@@ -334,8 +339,28 @@ func TestSetupApplyWritesConfDWithoutTouchingGlobalConfig(t *testing.T) {
 		t.Fatalf("setup with XDG_CONFIG_HOME failed: %s", stderrXDG.String())
 	}
 	xdgConf := filepath.Join(customXDG, "mise", "conf.d", "labrig.toml")
-	if _, err := os.Stat(xdgConf); err != nil {
+	fi, err := os.Stat(xdgConf)
+	if err != nil {
 		t.Fatalf("expected labrig.toml under XDG_CONFIG_HOME (%s): %v", xdgConf, err)
+	}
+	if runtime.GOOS != "windows" {
+		// Newly created config must stay restrictive (0600), and existing mode must be preserved.
+		if got := fi.Mode().Perm(); got != 0o600 {
+			t.Errorf("new labrig.toml mode = %o, want 0600", got)
+		}
+		if err := os.Chmod(xdgConf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := appXDG.Run(context.Background(), []string{"setup", "--with", "iac", "--apply"}); code != 0 {
+			t.Fatalf("second setup with XDG_CONFIG_HOME failed: %s", stderrXDG.String())
+		}
+		fi2, err := os.Stat(xdgConf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi2.Mode().Perm(); got != 0o600 {
+			t.Errorf("rewritten labrig.toml mode = %o, want preserved 0600", got)
+		}
 	}
 }
 
@@ -358,6 +383,24 @@ func TestDownIgnoresTerminatedTwinsWithReusedTitle(t *testing.T) {
 		t.Fatalf("destroyedIDs = %v, want [new222]", fc.destroyedIDs)
 	}
 
+	// Destroyed "lab-cluster" alongside live "lab-cluster-prod" must NOT redirect `down cluster` to lab-cluster-prod.
+	fcNoRedirect := &fakeClient{
+		sessions: []labctl.Session{
+			sessionWithState("old111", "lab-cluster", "k3s", "DESTROYED"),
+			runningSession("prod222", "lab-cluster-prod", "k3s"),
+		},
+	}
+	appNoRedirect, _, stderrNoRedirect := newTestApp(t, fcNoRedirect, nil)
+	if code := appNoRedirect.Run(context.Background(), []string{"down", "cluster"}); code == 0 {
+		t.Fatal("down cluster redirected to lab-cluster-prod despite exact destroyed lab-cluster")
+	}
+	if len(fcNoRedirect.destroyedIDs) != 0 {
+		t.Fatalf("Destroy called on unrelated live session: %v", fcNoRedirect.destroyedIDs)
+	}
+	if !strings.Contains(stderrNoRedirect.String(), "already DESTROYED") {
+		t.Errorf("stderr = %q, want already DESTROYED error", stderrNoRedirect.String())
+	}
+
 	// Only a dead session remaining must NOT be destroyed again.
 	fcDead := &fakeClient{
 		sessions: []labctl.Session{
@@ -370,6 +413,48 @@ func TestDownIgnoresTerminatedTwinsWithReusedTitle(t *testing.T) {
 	}
 	if len(fcDead.destroyedIDs) != 0 {
 		t.Fatalf("Destroy called on already-DESTROYED session: %v", fcDead.destroyedIDs)
+	}
+}
+
+func TestUpDistinguishesUnsupportedDistroFromGenericExit2(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh exit-2 test runs on POSIX hosts")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	exit2Err := exec.Command(shPath, "-c", "exit 2").Run()
+	if exit2Err == nil {
+		t.Fatal("expected exit 2 error")
+	}
+
+	// Generic labctl exit 2 (no unsupported-distro marker) must NOT report unsupported distro.
+	fcGeneric := &fakeClient{
+		startID:      "pg1",
+		sshRunErr:    exit2Err,
+		sshRunStderr: "Error: invalid machine option\n",
+	}
+	appGeneric, _, stderrGeneric := newTestApp(t, fcGeneric, nil)
+	if code := appGeneric.Run(context.Background(), []string{"up", "ubuntu", "--no-connect"}); code == 0 {
+		t.Fatal("expected non-zero exit on generic SSH exit 2")
+	}
+	if strings.Contains(stderrGeneric.String(), "does not support this distro") {
+		t.Errorf("generic exit 2 misdiagnosed as unsupported distro: %s", stderrGeneric.String())
+	}
+
+	// Exit 2 WITH bootstrap unsupported-distro marker must give the clean distro message.
+	fcAlpine := &fakeClient{
+		startID:      "pg2",
+		sshRunErr:    exit2Err,
+		sshRunStderr: "[labrig] Unsupported distro detected: Alpine Linux (musl libc).\n",
+	}
+	appAlpine, _, stderrAlpine := newTestApp(t, fcAlpine, nil)
+	if code := appAlpine.Run(context.Background(), []string{"up", "alpine", "--no-connect"}); code == 0 {
+		t.Fatal("expected non-zero exit on Alpine exit 2")
+	}
+	if !strings.Contains(stderrAlpine.String(), "does not support this distro") {
+		t.Errorf("Alpine exit 2 missing clean unsupported-distro message: %s", stderrAlpine.String())
 	}
 }
 
