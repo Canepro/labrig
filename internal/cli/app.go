@@ -241,16 +241,7 @@ func (a *App) cmdUp(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	reordered := reorderFlags(args, map[string]bool{
-		"--name": true, "-n": true,
-		"--with":    true,
-		"--machine": true, "-m": true,
-		"--user":           true,
-		"--ide":            true,
-		"--max-slots":      true,
-		"--protect-prefix": true,
-	})
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -392,13 +383,7 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	reordered := reorderFlags(args, map[string]bool{
-		"--with":    true,
-		"--machine": true, "-m": true,
-		"--user":           true,
-		"--protect-prefix": true,
-	})
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -505,12 +490,7 @@ func (a *App) cmdSSH(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	reordered := reorderFlags(args, map[string]bool{
-		"--machine": true, "-m": true,
-		"--user": true, "-u": true,
-		"--protect-prefix": true,
-	})
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
@@ -638,10 +618,7 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		fs.PrintDefaults()
 	}
 
-	reordered := reorderFlags(args, map[string]bool{
-		"--protect-prefix": true,
-	})
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -743,8 +720,7 @@ func (a *App) cmdInit(args []string) error {
 		fmt.Fprintf(a.Stderr, "Usage: labrig init <bash|zsh|pwsh> [flags]\n\nPrint shell aliases for eval or Invoke-Expression.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	reordered := reorderFlags(args, nil)
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsForSet(fs, args)); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -888,9 +864,22 @@ func buildSessionTitle(nameFlag, slug string, now time.Time) (string, error) {
 	return fmt.Sprintf("lab-%s-%s", slug, now.UTC().Format("1504")), nil
 }
 
-// reorderFlags moves flags ahead of positional arguments so users can write
-// `labrig up k3s --with dev` as well as `labrig up --with dev k3s`.
-func reorderFlags(args []string, valueFlags map[string]bool) []string {
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// reorderFlagsForSet moves flags (and their values) ahead of positional
+// arguments using the FlagSet's registered definitions so both single-dash
+// (-flag) and double-dash (--flag) forms stay paired with their values.
+func reorderFlagsForSet(fs *flag.FlagSet, args []string) []string {
+	valueFlags := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			return
+		}
+		valueFlags[f.Name] = true
+	})
+
 	var flags, positionals []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -899,14 +888,24 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
+			trimmed := strings.TrimLeft(arg, "-")
+			dashCount := len(arg) - len(trimmed)
+			name := trimmed
+			hasEq := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+				hasEq = true
 			}
-		} else {
-			positionals = append(positionals, arg)
+			if dashCount <= 2 && name != "" {
+				flags = append(flags, arg)
+				if !hasEq && valueFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+				continue
+			}
 		}
+		positionals = append(positionals, arg)
 	}
 	return append(flags, positionals...)
 }

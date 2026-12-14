@@ -557,3 +557,47 @@ func TestBuildEquipScriptFailsClosedOnMissingOrFailingBase64(t *testing.T) {
 		t.Fatalf("BuildEquipScript exited 0 when base64 failed:\n%s", out)
 	}
 }
+
+func TestSingleAndDoubleDashFlagsAfterPositionalPreserveTargets(t *testing.T) {
+	sessions := []labctl.Session{
+		runningSession("aaa", "lab-demo", "ubuntu-26-04"),
+		runningSession("bbb", "ci-build", "docker"),
+	}
+
+	// Both -protect-prefix and --protect-prefix after positional must destroy aaa (lab-demo), NEVER bbb (ci-build).
+	for _, flagSpelling := range []string{"-protect-prefix", "--protect-prefix"} {
+		fc := &fakeClient{
+			sessions:        sessions,
+			listAfterDelete: []labctl.Session{sessions[1]},
+		}
+		app, _, stderr := newTestApp(t, fc, nil)
+		if code := app.Run(context.Background(), []string{"down", "demo", flagSpelling, "ci-"}); code != 0 {
+			t.Fatalf("down demo %s ci- failed: %s", flagSpelling, stderr.String())
+		}
+		if len(fc.destroyedIDs) != 1 || fc.destroyedIDs[0] != "aaa" {
+			t.Fatalf("down demo %s ci- destroyed %v, want [aaa]", flagSpelling, fc.destroyedIDs)
+		}
+	}
+
+	// Same for equip: must SSH into aaa (lab-demo), NEVER bbb (ci-build).
+	for _, flagSpelling := range []string{"-protect-prefix", "--protect-prefix"} {
+		fc := &fakeClient{sessions: sessions}
+		app, _, stderr := newTestApp(t, fc, nil)
+		if code := app.Run(context.Background(), []string{"equip", "demo", flagSpelling, "ci-"}); code != 0 {
+			t.Fatalf("equip demo %s ci- failed: %s", flagSpelling, stderr.String())
+		}
+		if len(fc.sshRunCalls) != 1 || fc.sshRunCalls[0].id != "aaa" {
+			t.Fatalf("equip demo %s ci- targeted %+v, want aaa", flagSpelling, fc.sshRunCalls)
+		}
+	}
+
+	// Single-dash flags after positional in up must also stay paired with their values.
+	fcUp := &fakeClient{startID: "new999"}
+	appUp, _, stderrUp := newTestApp(t, fcUp, nil)
+	if code := appUp.Run(context.Background(), []string{"up", "k3s", "-name", "box1", "-max-slots", "5", "-no-connect", "-no-equip"}); code != 0 {
+		t.Fatalf("up with single-dash flags failed: %s", stderrUp.String())
+	}
+	if len(fcUp.startedOpts) != 1 || fcUp.startedOpts[0].Playground != "k3s" || fcUp.startedOpts[0].Title != "lab-box1" {
+		t.Fatalf("startedOpts = %+v, want k3s/lab-box1", fcUp.startedOpts)
+	}
+}
