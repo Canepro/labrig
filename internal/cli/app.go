@@ -641,10 +641,13 @@ func (a *App) cmdList(ctx context.Context, args []string) error {
 func (a *App) cmdDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	var protectFlag csvListFlag
+	var (
+		idFlag      = fs.String("id", "", "destroy by exact ID or unique ID prefix (never matches titles)")
+		protectFlag csvListFlag
+	)
 	fs.Var(&protectFlag, "protect-prefix", "additional comma-separated protected title prefixes (combines with LABRIG_PROTECTED_PREFIXES; repeatable)")
 	fs.Usage = func() {
-		fmt.Fprintf(a.Stderr, "Usage: labrig down <session> [flags]\n\nDestroy a playground session and confirm its removal. Protected prefixes are never destroyed.\n\nFlags:\n")
+		fmt.Fprintf(a.Stderr, "Usage: labrig down <session> [flags]\n       labrig down --id <id-prefix> [flags]\n\nDestroy a playground session and confirm its removal. Protected prefixes are never destroyed.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
@@ -655,8 +658,12 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return errors.New("specify the session name or ID to destroy (run 'labrig ls' to list active sessions)")
+	useID := flagWasSet(fs, "id")
+	if useID && fs.NArg() > 0 {
+		return errors.New("pass either a session name or --id, not both")
+	}
+	if !useID && fs.NArg() != 1 {
+		return errors.New("specify the exact session name or full ID to destroy (or use --id <prefix>; run 'labrig ls' to list active sessions)")
 	}
 
 	sessions, err := a.Client.List(ctx, false)
@@ -664,7 +671,12 @@ func (a *App) cmdDown(ctx context.Context, args []string) error {
 		return err
 	}
 	protected := a.resolveProtectedPrefixes(protectFlag.values)
-	session, err := labctl.ResolveDestroyTarget(sessions, fs.Arg(0))
+	var session labctl.Session
+	if useID {
+		session, err = labctl.ResolveDestroyByID(sessions, *idFlag)
+	} else {
+		session, err = labctl.ResolveDestroyTarget(sessions, fs.Arg(0))
+	}
 	if err != nil {
 		return err
 	}

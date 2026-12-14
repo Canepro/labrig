@@ -427,14 +427,60 @@ func TestDownIgnoresTerminatedTwinsWithReusedTitle(t *testing.T) {
 		})
 	}
 
-	// Unique 10-char hex short ID from `labrig ls` still works cleanly for down.
+	// Bare hex name (retained or expired) must NEVER redirect to an unrelated session whose ID starts with it.
+	for _, tc := range []struct {
+		name     string
+		sessions []labctl.Session
+	}{
+		{
+			name: "retained destroyed hex title",
+			sessions: []labctl.Session{
+				sessionWithState("dead00000000000000000001", "lab-6b1f44a2a2", "ubuntu-26-04", "DESTROYED"),
+				runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s"),
+			},
+		},
+		{
+			name: "expired destroyed hex title",
+			sessions: []labctl.Session{
+				runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcHex := &fakeClient{sessions: tc.sessions}
+			appHex, _, _ := newTestApp(t, fcHex, nil)
+			if code := appHex.Run(context.Background(), []string{"down", "6b1f44a2a2"}); code == 0 {
+				t.Fatal("bare down 6b1f44a2a2 redirected to unrelated session by ID prefix")
+			}
+			if len(fcHex.destroyedIDs) != 0 {
+				t.Fatalf("Destroy called on unrelated live session: %v", fcHex.destroyedIDs)
+			}
+		})
+	}
+
+	// Simultaneous live ID and title collision must fail closed as ambiguous.
+	fcCollide := &fakeClient{
+		sessions: []labctl.Session{
+			runningSession("abc123", "lab-first", "ubuntu-26-04"),
+			runningSession("other999", "lab-abc123", "ubuntu-26-04"),
+		},
+	}
+	appCollide, _, stderrCollide := newTestApp(t, fcCollide, nil)
+	if code := appCollide.Run(context.Background(), []string{"down", "abc123"}); code == 0 {
+		t.Fatal("down abc123 succeeded despite live ID/title collision")
+	}
+	if len(fcCollide.destroyedIDs) != 0 || !strings.Contains(stderrCollide.String(), "ambiguous") {
+		t.Fatalf("expected ambiguity refusal with zero destroys; destroyed=%v stderr=%q", fcCollide.destroyedIDs, stderrCollide.String())
+	}
+
+	// Explicit --id <prefix> resolves the unique ID prefix cleanly.
 	fcShortID := &fakeClient{
 		sessions:        []labctl.Session{runningSession("6b1f44a2a262bea85e927d9c", "lab-cluster-prod", "k3s")},
 		listAfterDelete: []labctl.Session{},
 	}
 	appShortID, _, stderrShortID := newTestApp(t, fcShortID, nil)
-	if code := appShortID.Run(context.Background(), []string{"down", "6b1f44a2a2"}); code != 0 {
-		t.Fatalf("down by 10-char short ID failed: %s", stderrShortID.String())
+	if code := appShortID.Run(context.Background(), []string{"down", "--id", "6b1f44a2a2"}); code != 0 {
+		t.Fatalf("down --id 6b1f44a2a2 failed: %s", stderrShortID.String())
 	}
 	if len(fcShortID.destroyedIDs) != 1 || fcShortID.destroyedIDs[0] != "6b1f44a2a262bea85e927d9c" {
 		t.Fatalf("destroyedIDs = %v, want full ID", fcShortID.destroyedIDs)

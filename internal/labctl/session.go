@@ -218,11 +218,9 @@ func CheckCapacity(sessions []Session, maxSlots int) error {
 }
 
 // ResolveDestroyTarget resolves a non-terminal session for destructive operations
-// using strict matching only: exact ID, exact title, exact "lab-"+query title,
-// or a unique hex ID prefix of at least 8 characters (matching `labrig ls`).
-// Title prefix fallback is intentionally disallowed so a stale or expired name
-// (e.g. `down cluster`) can never redirect destruction to an unrelated session
-// such as `lab-cluster-prod`.
+// using exact matching only (exact full ID, exact title, or exact "lab-"+query
+// title). Any collision between a live ID and a live title fails closed as
+// ambiguous. Abbreviated ID prefixes require explicit ResolveDestroyByID.
 func ResolveDestroyTarget(sessions []Session, query string) (Session, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -230,77 +228,68 @@ func ResolveDestroyTarget(sessions []Session, query string) (Session, error) {
 	}
 
 	live := NonTerminalSessions(sessions)
-	if s, matched, err := resolveExactSession(live, q); matched || err != nil {
-		return s, err
-	}
-
-	if len(q) >= 8 && isHexString(q) {
-		ql := strings.ToLower(q)
-		var idMatches []Session
-		for _, s := range live {
-			if strings.HasPrefix(strings.ToLower(s.ID), ql) {
-				idMatches = append(idMatches, s)
-			}
-		}
-		if len(idMatches) == 1 {
-			return idMatches[0], nil
-		}
-		if len(idMatches) > 1 {
-			names := make([]string, 0, len(idMatches))
-			for _, s := range idMatches {
-				names = append(names, fmt.Sprintf("%s [%s]", s.DisplayName(), shortID(s.ID)))
-			}
-			return Session{}, fmt.Errorf("ambiguous ID prefix %q (%s); pass a longer ID", q, strings.Join(names, ", "))
-		}
-	}
-
-	return Session{}, fmt.Errorf("no active playground matching %q (pass the exact name, full ID, or 8+ char ID prefix from 'labrig ls')", q)
-}
-
-func isHexString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
-func resolveExactSession(sessions []Session, q string) (Session, bool, error) {
 	ql := strings.ToLower(q)
 	labPrefixed := "lab-" + ql
 
-	for _, s := range sessions {
+	var matches []Session
+	seen := make(map[string]bool)
+	for _, s := range live {
+		titleLower := strings.ToLower(strings.TrimSpace(s.Title))
+		if strings.EqualFold(s.ID, q) || titleLower == ql || titleLower == labPrefixed {
+			if !seen[s.ID] {
+				seen[s.ID] = true
+				matches = append(matches, s)
+			}
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		names := make([]string, 0, len(matches))
+		for _, s := range matches {
+			names = append(names, fmt.Sprintf("%s [%s]", s.DisplayName(), s.ID))
+		}
+		return Session{}, fmt.Errorf("ambiguous match %q (%s); pass --id <id>", q, strings.Join(names, ", "))
+	}
+
+	return Session{}, fmt.Errorf("no active playground matching %q (pass the exact name, full ID, or --id <prefix> from 'labrig ls')", q)
+}
+
+// ResolveDestroyByID resolves a non-terminal session explicitly by full ID or
+// unique ID prefix (never matching session titles).
+func ResolveDestroyByID(sessions []Session, idQuery string) (Session, error) {
+	q := strings.TrimSpace(idQuery)
+	if q == "" {
+		return Session{}, fmt.Errorf("session ID is required with --id")
+	}
+
+	live := NonTerminalSessions(sessions)
+	for _, s := range live {
 		if strings.EqualFold(s.ID, q) {
-			return s, true, nil
+			return s, nil
 		}
 	}
-	var exactTitle []Session
-	for _, s := range sessions {
-		if strings.EqualFold(strings.TrimSpace(s.Title), q) {
-			exactTitle = append(exactTitle, s)
+
+	ql := strings.ToLower(q)
+	var prefixMatches []Session
+	for _, s := range live {
+		if strings.HasPrefix(strings.ToLower(s.ID), ql) {
+			prefixMatches = append(prefixMatches, s)
 		}
 	}
-	if len(exactTitle) == 1 {
-		return exactTitle[0], true, nil
+	if len(prefixMatches) == 1 {
+		return prefixMatches[0], nil
 	}
-	if len(exactTitle) > 1 {
-		return Session{}, true, fmt.Errorf("ambiguous title %q matches %d sessions; use the playground ID", q, len(exactTitle))
-	}
-	var exactPrefixed []Session
-	for _, s := range sessions {
-		if strings.EqualFold(strings.TrimSpace(s.Title), labPrefixed) {
-			exactPrefixed = append(exactPrefixed, s)
+	if len(prefixMatches) > 1 {
+		names := make([]string, 0, len(prefixMatches))
+		for _, s := range prefixMatches {
+			names = append(names, fmt.Sprintf("%s [%s]", s.DisplayName(), shortID(s.ID)))
 		}
+		return Session{}, fmt.Errorf("ambiguous ID prefix %q (%s); pass a longer ID", q, strings.Join(names, ", "))
 	}
-	if len(exactPrefixed) == 1 {
-		return exactPrefixed[0], true, nil
-	}
-	if len(exactPrefixed) > 1 {
-		return Session{}, true, fmt.Errorf("ambiguous name %q matches %d sessions; use the playground ID", q, len(exactPrefixed))
-	}
-	return Session{}, false, nil
+
+	return Session{}, fmt.Errorf("no active playground with ID matching %q (run 'labrig ls' to see active sessions)", q)
 }
 
 // ResolveSession selects one session matching query by exact ID, exact Title,
