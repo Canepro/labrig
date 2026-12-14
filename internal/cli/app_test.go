@@ -585,8 +585,23 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Fake mise reports only real backing installs via `mise which <bin>`.
-	fakeMise := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"which\" ] && [ \"$2\" = \"tmux\" ]; then\n  printf '%%s\\n' '%s'\n  exit 0\nfi\nexit 1\n", tmuxReal)
+	customShims := filepath.Join(tmp, "custom-shims")
+	xdgData := filepath.Join(tmp, "xdg-data")
+	xdgShims := filepath.Join(xdgData, "mise", "shims")
+	for _, d := range []string{customShims, xdgShims} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(customShims, "dive"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdgShims, "xh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Fake mise reports a real backing install for tmux and a shim path for xh
+	// so both PATH and `mise which` shim exclusion are exercised.
+	fakeMise := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"which\" ] && [ \"$2\" = \"tmux\" ]; then\n  printf '%%s\\n' '%s'\n  exit 0\nfi\nif [ \"$1\" = \"which\" ] && [ \"$2\" = \"xh\" ]; then\n  printf '%%s\\n' '%s'\n  exit 0\nfi\nexit 1\n", tmuxReal, filepath.Join(xdgShims, "xh"))
 	if err := os.WriteFile(filepath.Join(localBin, "mise"), []byte(fakeMise), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -610,14 +625,6 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		}
 	}
 
-	customShims := filepath.Join(tmp, "custom-shims")
-	if err := os.MkdirAll(customShims, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(customShims, "dive"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
 	expectedTools, err := profiles.ResolveTools([]string{"ops"})
 	if err != nil {
 		t.Fatalf("ResolveTools(ops) error: %v", err)
@@ -625,12 +632,14 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 	probe := BuildCheckScript(expectedTools)
 	cmd := exec.Command(shPath, "-s")
 	cmd.Stdin = strings.NewReader(probe)
-	// Include trailing slashes on shim dirs and set MISE_SHIMS_DIR independently
-	// to prove all three shim roots are normalized and excluded.
+	// Include trailing slashes on XDG_DATA_HOME, MISE_SHIMS_DIR, and PATH entries
+	// with three distinct shim roots (default HOME, XDG_DATA_HOME, MISE_SHIMS_DIR)
+	// to prove all three are normalized and excluded.
 	cmd.Env = []string{
-		"HOME=" + filepath.Join(tmp, "home"),
+		"HOME=" + filepath.Join(tmp, "home") + "/",
+		"XDG_DATA_HOME=" + xdgData + "/",
 		"MISE_SHIMS_DIR=" + customShims + "/",
-		"PATH=" + miseShims + "/:" + customShims + "/:" + sysBin,
+		"PATH=" + miseShims + "/:" + xdgShims + "/:" + customShims + "/:" + sysBin,
 	}
 	rawOut, err := cmd.CombinedOutput()
 	if err != nil {
@@ -652,6 +661,7 @@ func TestCheckExecutesProbeAndRendersTable(t *testing.T) {
 		"jq          core     installed  system",
 		"tmux        ops      installed  mise",
 		tmuxReal,
+		"xh          ops      missing    -       -",
 		"dive        ops      missing    -       -",
 		"trivy       ops      missing    -       -",
 		fmt.Sprintf("Summary: 2/%d tools installed (%d missing).", len(expectedTools), len(expectedTools)-2),
