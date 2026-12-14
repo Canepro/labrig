@@ -440,26 +440,43 @@ func (a *App) cmdEquip(ctx context.Context, args []string) error {
 
 func (a *App) equipRemote(ctx context.Context, id, machine, user string, tools []profiles.ToolSpec, force bool) error {
 	payload := BuildEquipScript(tools, force)
-	return a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, a.Stderr, "bash", "-s")
+	return a.Client.SSHRun(ctx, id, machine, user, strings.NewReader(payload), a.Stdout, a.Stderr, "sh", "-s")
 }
 
-// BuildEquipScript wraps the canonical embedded bootstrap.sh with pure-base64
-// environment exports on stdin so zero user data crosses the remote SSH argv boundary.
+// BuildEquipScript wraps the canonical embedded bootstrap.sh inside a minimal
+// POSIX sh preamble so Alpine/NixOS diagnostics run even when bash is absent,
+// and passes all data as pure base64 on stdin so zero user data crosses the
+// remote SSH argv boundary.
 func BuildEquipScript(tools []profiles.ToolSpec, force bool) string {
 	specsB64 := base64.StdEncoding.EncodeToString([]byte(profiles.FormatToolSpecs(tools)))
 	aliasesB64 := base64.StdEncoding.EncodeToString([]byte(labrig.BashAliases))
+	bootstrapB64 := base64.StdEncoding.EncodeToString([]byte(labrig.BootstrapScript))
 	forceVal := "0"
 	if force {
 		forceVal = "1"
 	}
 	var b strings.Builder
+	b.WriteString("set -eu\n")
+	b.WriteString("if [ \"${LABRIG_ALLOW_UNSUPPORTED:-0}\" != \"1\" ]; then\n")
+	b.WriteString("  if [ -f /etc/alpine-release ]; then\n")
+	b.WriteString("    printf '[labrig] Unsupported distro detected: Alpine Linux (musl libc).\\n' >&2\n")
+	b.WriteString("    printf '[labrig] Prebuilt mise tool binaries target glibc Linux. Use apk inside Alpine or set LABRIG_ALLOW_UNSUPPORTED=1.\\n' >&2\n")
+	b.WriteString("    exit 2\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [ -f /etc/NIXOS ]; then\n")
+	b.WriteString("    printf '[labrig] Unsupported distro detected: NixOS.\\n' >&2\n")
+	b.WriteString("    printf '[labrig] Use nix-shell / nix profile on NixOS or set LABRIG_ALLOW_UNSUPPORTED=1.\\n' >&2\n")
+	b.WriteString("    exit 2\n")
+	b.WriteString("  fi\n")
+	b.WriteString("fi\n")
+	b.WriteString("if ! command -v bash >/dev/null 2>&1; then\n")
+	b.WriteString("  printf '[labrig] ERROR: bash is required on the target playground to run labrig bootstrap.\\n' >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
 	fmt.Fprintf(&b, "export LABRIG_FORCE='%s'\n", forceVal)
 	fmt.Fprintf(&b, "export LABRIG_TOOL_SPECS_B64='%s'\n", specsB64)
 	fmt.Fprintf(&b, "export LABRIG_ALIASES_B64='%s'\n", aliasesB64)
-	b.WriteString(labrig.BootstrapScript)
-	if !strings.HasSuffix(labrig.BootstrapScript, "\n") {
-		b.WriteByte('\n')
-	}
+	fmt.Fprintf(&b, "printf '%%s' '%s' | base64 -d | bash -s\n", bootstrapB64)
 	return b.String()
 }
 

@@ -45,6 +45,50 @@ func TestParseSessionsJSON(t *testing.T) {
 	if err != nil || len(empty) != 0 {
 		t.Errorf("ParseSessionsJSON(null) = (%v, %v), want empty/nil", empty, err)
 	}
+	emptyArr, err := ParseSessionsJSON("[]")
+	if err != nil || len(emptyArr) != 0 {
+		t.Errorf("ParseSessionsJSON([]) = (%v, %v), want empty/nil", emptyArr, err)
+	}
+	for _, blank := range []string{"", "   \n"} {
+		if _, err := ParseSessionsJSON(blank); err == nil {
+			t.Errorf("ParseSessionsJSON(%q) = nil error, want error on empty output", blank)
+		}
+	}
+}
+
+func TestMixedMachineStatesWithoutStateEvents(t *testing.T) {
+	mk := func(states ...string) Session {
+		machines := make([]MachineStatus, 0, len(states))
+		for i, st := range states {
+			machines = append(machines, MachineStatus{Name: "m" + string(rune('1'+i)), State: st})
+		}
+		return Session{ID: "mixed", Status: SessionStatus{Machines: machines}}
+	}
+
+	// Both orderings of STOPPED + RUNNING must report active and non-terminal.
+	for _, s := range []Session{mk("STOPPED", "RUNNING"), mk("RUNNING", "STOPPED")} {
+		if !s.IsActive() {
+			t.Errorf("mixed machines %+v: IsActive=false, want true", s.Status.Machines)
+		}
+		if s.IsTerminal() {
+			t.Errorf("mixed machines %+v: IsTerminal=true, want false", s.Status.Machines)
+		}
+		if s.State() != "RUNNING" {
+			t.Errorf("mixed machines %+v: State=%q, want RUNNING", s.Status.Machines, s.State())
+		}
+	}
+
+	// STOPPED + STOPPING is neither active nor terminal.
+	stopping := mk("STOPPED", "STOPPING")
+	if stopping.IsActive() || stopping.IsTerminal() || stopping.State() != "STOPPING" {
+		t.Errorf("STOPPED+STOPPING: active=%v terminal=%v state=%q", stopping.IsActive(), stopping.IsTerminal(), stopping.State())
+	}
+
+	// All machines STOPPED is terminal and not active.
+	allStopped := mk("STOPPED", "TERMINATED")
+	if allStopped.IsActive() || !allStopped.IsTerminal() {
+		t.Errorf("all terminal: active=%v terminal=%v", allStopped.IsActive(), allStopped.IsTerminal())
+	}
 }
 
 func TestCapacityAndProtectedGuards(t *testing.T) {

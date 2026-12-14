@@ -206,11 +206,14 @@ func (c *ExecClient) runCapture(ctx context.Context, args ...string) (string, st
 	return stdout.String(), stderr.String(), err
 }
 
-// ParseSessionsJSON decodes `labctl playground list -o json` output, tolerating
-// empty output or JSON null when no sessions exist.
+// ParseSessionsJSON decodes `labctl playground list -o json` output, accepting
+// JSON `[]` or `null` when no sessions exist while rejecting empty output.
 func ParseSessionsJSON(raw string) ([]Session, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "null" {
+	if trimmed == "" {
+		return nil, errors.New("empty output from labctl playground list -o json")
+	}
+	if trimmed == "null" {
 		return nil, nil
 	}
 	var sessions []Session

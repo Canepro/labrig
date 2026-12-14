@@ -43,22 +43,8 @@ type MachineSpec struct {
 	Name string `json:"name"`
 }
 
-// State returns the latest reported lifecycle state for the session.
-func (s Session) State() string {
-	if n := len(s.Status.StateEvents); n > 0 {
-		return strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State))
-	}
-	for _, m := range s.Status.Machines {
-		if st := strings.ToUpper(strings.TrimSpace(m.State)); st != "" {
-			return st
-		}
-	}
-	return "UNKNOWN"
-}
-
-// IsActive reports whether the session occupies an active playground slot.
-func (s Session) IsActive() bool {
-	switch s.State() {
+func isActiveState(state string) bool {
+	switch state {
 	case "CREATED", "WARMING_UP", "WARMED_UP", "STARTING", "INITIALIZING", "RUNNING":
 		return true
 	default:
@@ -66,14 +52,80 @@ func (s Session) IsActive() bool {
 	}
 }
 
-// IsTerminal reports whether the session is in a known terminal state.
-func (s Session) IsTerminal() bool {
-	switch s.State() {
+func isTerminalState(state string) bool {
+	switch state {
 	case "STOPPED", "TERMINATED", "DESTROYED", "DELETED":
 		return true
 	default:
 		return false
 	}
+}
+
+// State returns the authoritative lifecycle state for the session.
+// When session-level state events are absent, any active machine state takes
+// precedence over non-terminal states, which in turn take precedence over
+// terminal states.
+func (s Session) State() string {
+	if n := len(s.Status.StateEvents); n > 0 {
+		if st := strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)); st != "" {
+			return st
+		}
+	}
+	firstNonTerminal := ""
+	firstTerminal := ""
+	for _, m := range s.Status.Machines {
+		st := strings.ToUpper(strings.TrimSpace(m.State))
+		if st == "" {
+			st = "UNKNOWN"
+		}
+		if isActiveState(st) {
+			return st
+		}
+		if !isTerminalState(st) && firstNonTerminal == "" {
+			firstNonTerminal = st
+		}
+		if isTerminalState(st) && firstTerminal == "" {
+			firstTerminal = st
+		}
+	}
+	if firstNonTerminal != "" {
+		return firstNonTerminal
+	}
+	if firstTerminal != "" {
+		return firstTerminal
+	}
+	return "UNKNOWN"
+}
+
+// IsActive reports whether the session occupies an active playground slot.
+func (s Session) IsActive() bool {
+	if n := len(s.Status.StateEvents); n > 0 {
+		return isActiveState(strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)))
+	}
+	for _, m := range s.Status.Machines {
+		if isActiveState(strings.ToUpper(strings.TrimSpace(m.State))) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTerminal reports whether the session is in a known terminal state.
+// When session-level state events are absent, every reported machine must be
+// in a known terminal state.
+func (s Session) IsTerminal() bool {
+	if n := len(s.Status.StateEvents); n > 0 {
+		return isTerminalState(strings.ToUpper(strings.TrimSpace(s.Status.StateEvents[n-1].State)))
+	}
+	if len(s.Status.Machines) == 0 {
+		return false
+	}
+	for _, m := range s.Status.Machines {
+		if !isTerminalState(strings.ToUpper(strings.TrimSpace(m.State))) {
+			return false
+		}
+	}
+	return true
 }
 
 // DisplayName returns the session title when set, otherwise its playground slug + short ID.

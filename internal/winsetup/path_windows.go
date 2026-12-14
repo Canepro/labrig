@@ -5,7 +5,6 @@ package winsetup
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -23,11 +22,13 @@ const (
 	smtoAbortIfHung  = uintptr(0x0002)
 	notifyTimeoutMs  = uintptr(5000)
 	envKeyAccessMask = syscall.KEY_QUERY_VALUE | syscall.KEY_SET_VALUE
+	maxRegReadTries  = 5
 )
 
 // ApplyUserPath reads ONLY the Windows User PATH from HKCU\Environment (never
-// Machine PATH), merges dirsToAdd via MergeUserPath, preserves Unicode and
-// REG_EXPAND_SZ/REG_SZ value kinds, and broadcasts WM_SETTINGCHANGE when updated.
+// Machine PATH), merges dirsToAdd via MergeUserPath, preserves Unicode and the
+// existing supported registry string kind (REG_EXPAND_SZ or REG_SZ), and
+// broadcasts WM_SETTINGCHANGE when updated.
 func ApplyUserPath(dirsToAdd []string) ([]string, error) {
 	subkey, err := syscall.UTF16PtrFromString("Environment")
 	if err != nil {
@@ -54,17 +55,7 @@ func ApplyUserPath(dirsToAdd []string) ([]string, error) {
 		return nil, nil
 	}
 
-	// Preserve REG_EXPAND_SZ whenever already expandable or when the merged value
-	// contains unexpanded %VAR% references; otherwise keep the existing string kind.
-	writeType := valType
-	if writeType != syscall.REG_SZ && writeType != syscall.REG_EXPAND_SZ {
-		writeType = syscall.REG_EXPAND_SZ
-	}
-	if strings.Contains(merged, "%") {
-		writeType = syscall.REG_EXPAND_SZ
-	}
-
-	if err := setRegString(handle, valName, writeType, merged); err != nil {
+	if err := setRegString(handle, valName, valType, merged); err != nil {
 		return nil, fmt.Errorf("write User PATH: %w", err)
 	}
 
@@ -73,24 +64,44 @@ func ApplyUserPath(dirsToAdd []string) ([]string, error) {
 }
 
 func queryRegString(handle syscall.Handle, name *uint16) (string, uint32, error) {
-	var valType uint32
-	var byteLen uint32
-	err := syscall.RegQueryValueEx(handle, name, nil, &valType, nil, &byteLen)
-	if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
-		return "", syscall.REG_EXPAND_SZ, nil
+	for attempt := 0; attempt < maxRegReadTries; attempt++ {
+		var valType uint32
+		var byteLen uint32
+		err := syscall.RegQueryValueEx(handle, name, nil, &valType, nil, &byteLen)
+		if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
+			return "", syscall.REG_EXPAND_SZ, nil
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		if valType != syscall.REG_SZ && valType != syscall.REG_EXPAND_SZ {
+			return "", 0, fmt.Errorf("unsupported HKCU\\Environment\\Path registry value type %d (expected REG_SZ or REG_EXPAND_SZ)", valType)
+		}
+		if byteLen == 0 {
+			return "", valType, nil
+		}
+		if byteLen%2 != 0 {
+			return "", 0, fmt.Errorf("malformed UTF-16 registry byte length %d", byteLen)
+		}
+
+		buf := make([]uint16, byteLen/2)
+		readLen := byteLen
+		err = syscall.RegQueryValueEx(handle, name, nil, &valType, (*byte)(unsafe.Pointer(&buf[0])), &readLen)
+		if errors.Is(err, syscall.ERROR_MORE_DATA) {
+			continue
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		if valType != syscall.REG_SZ && valType != syscall.REG_EXPAND_SZ {
+			return "", 0, fmt.Errorf("unsupported HKCU\\Environment\\Path registry value type %d (expected REG_SZ or REG_EXPAND_SZ)", valType)
+		}
+		if readLen%2 != 0 {
+			return "", 0, fmt.Errorf("malformed UTF-16 registry byte length %d", readLen)
+		}
+		return syscall.UTF16ToString(buf[:readLen/2]), valType, nil
 	}
-	if err != nil {
-		return "", 0, err
-	}
-	if byteLen == 0 {
-		return "", valType, nil
-	}
-	buf := make([]uint16, (byteLen+1)/2)
-	err = syscall.RegQueryValueEx(handle, name, nil, &valType, (*byte)(unsafe.Pointer(&buf[0])), &byteLen)
-	if err != nil {
-		return "", 0, err
-	}
-	return syscall.UTF16ToString(buf), valType, nil
+	return "", 0, errors.New("HKCU\\Environment\\Path kept growing while reading")
 }
 
 func setRegString(handle syscall.Handle, name *uint16, valType uint32, val string) error {

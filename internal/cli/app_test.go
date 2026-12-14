@@ -163,9 +163,13 @@ func TestUpReordersFlagsAutoEquipsK3sAndUsesStdinOnly(t *testing.T) {
 		t.Fatalf("sshRunCalls = %d, want 1", len(fc.sshRunCalls))
 	}
 	call := fc.sshRunCalls[0]
-	// Remote SSH argv must stay strictly ["bash", "-s"] with zero user/tool args.
-	if strings.Join(call.remoteArgs, " ") != "bash -s" {
-		t.Errorf("remoteArgs = %v, want [bash -s]", call.remoteArgs)
+	// Remote SSH argv must stay strictly ["sh", "-s"] with zero user/tool args,
+	// and the POSIX preamble must check Alpine/NixOS before invoking bash.
+	if strings.Join(call.remoteArgs, " ") != "sh -s" {
+		t.Errorf("remoteArgs = %v, want [sh -s]", call.remoteArgs)
+	}
+	if !strings.Contains(call.stdin, "/etc/alpine-release") || !strings.Contains(call.stdin, "command -v bash") {
+		t.Errorf("stdin script missing POSIX Alpine/bash preflight:\n%s", call.stdin)
 	}
 	// Decode LABRIG_TOOL_SPECS_B64 from stdin and confirm k8s (auto) + dev tools are present.
 	var encoded string
@@ -473,4 +477,32 @@ func TestConcurrentUpSerializedByLocalLock(t *testing.T) {
 	if len(fc.startedOpts) != 1 {
 		t.Fatalf("Start called %d times, want 1", len(fc.startedOpts))
 	}
+}
+
+func TestSlotLockNotBrokenByOldModTimeWhileHeld(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "up.lock")
+	unlock, err := acquireSlotLock(context.Background(), lockPath, time.Second)
+	if err != nil {
+		t.Fatalf("initial acquireSlotLock failed: %v", err)
+	}
+	defer unlock()
+
+	// Backdate mtime past any hypothetical stale threshold; a live OS lock must still hold.
+	old := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatalf("Chtimes failed: %v", err)
+	}
+
+	if unlock2, err := acquireSlotLock(context.Background(), lockPath, 150*time.Millisecond); err == nil {
+		unlock2()
+		t.Fatal("second acquireSlotLock stole an actively held lock with old mtime")
+	}
+
+	unlock()
+
+	unlock3, err := acquireSlotLock(context.Background(), lockPath, time.Second)
+	if err != nil {
+		t.Fatalf("acquireSlotLock after release failed: %v", err)
+	}
+	unlock3()
 }

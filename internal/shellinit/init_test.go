@@ -198,11 +198,14 @@ func TestBootstrapIncrementalToolsMarkersAndSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate mise: `mise install` creates executable shims for every key in labrig.toml.
+	// Simulate mise: `mise install` logs each invocation and creates executable shims
+	// for every key in labrig.toml.
+	miseLog := filepath.Join(tmp, "mise-install.log")
 	fakeMise := filepath.Join(localBin, "mise")
 	miseScript := `#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "install" ]; then
+  echo "install" >> "` + miseLog + `"
   conf="${XDG_CONFIG_HOME}/mise/conf.d/labrig.toml"
   shims="${XDG_DATA_HOME}/mise/shims"
   mkdir -p "$shims"
@@ -263,6 +266,27 @@ fi
 	}
 	if !strings.Contains(string(conf2), `"alpha" = "latest"`) || !strings.Contains(string(conf2), `"beta" = "latest"`) {
 		t.Fatalf("run 2 dropped previously managed tool:\n%s", conf2)
+	}
+
+	// Stale/broken mise shim must still invoke `mise install` to reconcile rather than skipping.
+	staleShim := filepath.Join(shimsDir, "gamma")
+	if err := os.WriteFile(staleShim, []byte("#!/usr/bin/env bash\nexit 127\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	beforeLog, _ := os.ReadFile(miseLog)
+	if out, err := runBoot("gamma|gamma|latest\n"); err != nil {
+		t.Fatalf("bootstrap stale-shim run failed: %v\n%s", err, out)
+	}
+	afterLog, _ := os.ReadFile(miseLog)
+	if len(afterLog) <= len(beforeLog) {
+		t.Fatalf("stale mise shim prevented mise install reconciliation (log unchanged: %q)", string(afterLog))
+	}
+	conf3, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(conf3), `"gamma" = "latest"`) {
+		t.Fatalf("stale-shim run omitted gamma from labrig.toml:\n%s", conf3)
 	}
 
 	// Symlinked .bashrc must remain a symlink and update the real target.

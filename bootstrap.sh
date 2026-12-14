@@ -334,11 +334,8 @@ main() {
       managed_vers+=("$ver")
     fi
 
-    if [ "$LABRIG_FORCE" != "1" ] && command -v "$bin" >/dev/null 2>&1; then
-      skipped="${skipped:+$skipped, }$bin"
-      continue
-    fi
-
+    # Always reconcile managed tools through mise so stale or broken shims are
+    # repaired; mise skips already-installed tools idempotently.
     queued="${queued:+$queued, }$key@$ver"
   done <<< "$specs"
 
