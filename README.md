@@ -138,6 +138,26 @@ bash scripts/check-repo.sh
 
 Runs `gofmt`, `go vet`, `go test -race ./...`, `shellcheck`, and cross-OS builds (`linux`, `darwin`, `windows`).
 
+## Tagged releases
+
+Merge ready changes together, then push one `v*` tag on the latest commit
+of `main`. The release workflow checks before building and again just before
+publishing. It stops if `main` moved or a ready pull request still targets it.
+
+A non-draft pull request is ready when its checks pass and someone with
+write access approved the latest commit or a maintainer added `release-ready`.
+The label also works when there are no checks. Required reviews and requests
+for changes from reviewers with write access still apply.
+
+Only for an urgent security fix or a live fault, set the repository Actions
+variable `RELEASE_EXCEPTION` before pushing the tag. Use the tag, full commit,
+`urgent-security` or `live-fault`, and the issue number, separated by spaces.
+For example, `v1.2.3 <full-commit> live-fault #42`. The exception applies only
+to that tag and commit, which can differ from `main`. Clear the variable
+afterward. Verification and the build still run. Even an urgent release
+stops on incomplete GitHub data, including a list of more than 100 open
+pull requests, labels on one PR or latest reviews from writers on one PR.
+
 ## License
 
 [MIT](LICENSE)
